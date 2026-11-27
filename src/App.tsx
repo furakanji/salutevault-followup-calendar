@@ -2,11 +2,13 @@ import { useState, useEffect } from 'react';
 import {
   Database,
   Calendar as CalendarIcon,
-  Layers
+  Layers,
+  Clock
 } from 'lucide-react';
 import { PatientHeader } from './components/PatientHeader';
 import { BatchUploader } from './components/BatchUploader';
 import { DocumentList } from './components/DocumentList';
+import { ClinicalTimeline } from './components/ClinicalTimeline';
 import { AddToCalendarButton } from './AddToCalendarButton';
 import { PatientZeroDocument, PatientZeroProfile } from './types/clinical';
 import {
@@ -20,7 +22,7 @@ import {
 export function App() {
   const [profile, setProfile] = useState<PatientZeroProfile | null>(null);
   const [documents, setDocuments] = useState<PatientZeroDocument[]>([]);
-  const [activeTab, setActiveTab] = useState<'cartella' | 'manuale'>('cartella');
+  const [activeTab, setActiveTab] = useState<'cartella' | 'timeline' | 'manuale'>('cartella');
 
   // Stato per il creatore manuale rapido
   const [manualEvent, setManualEvent] = useState({
@@ -63,6 +65,9 @@ export function App() {
     }
   };
 
+  // Conteggio follow-up attivi
+  const followUpCount = documents.filter((d) => d.extraction.suggestedFollowUp).length;
+
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col justify-between">
       {/* Top Header */}
@@ -95,7 +100,7 @@ export function App() {
       {/* Main Body */}
       <main className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-8 w-full flex-1 space-y-6">
         {/* Navigation Tabs */}
-        <div className="flex items-center gap-2 border-b border-slate-200 pb-3">
+        <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-3">
           <button
             type="button"
             onClick={() => setActiveTab('cartella')}
@@ -106,7 +111,20 @@ export function App() {
             }`}
           >
             <Layers className="w-4 h-4" />
-            <span>Fascicolo & Batch Upload (Paziente Zero)</span>
+            <span>Fascicolo & Upload Batch ({documents.length})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('timeline')}
+            className={`flex items-center gap-2 px-4 py-2 text-xs font-bold rounded-xl transition-all ${
+              activeTab === 'timeline'
+                ? 'bg-blue-600 text-white shadow-sm'
+                : 'text-slate-600 hover:text-slate-900 bg-white border border-slate-200'
+            }`}
+          >
+            <Clock className="w-4 h-4" />
+            <span>Timeline Cronologica Follow-up ({followUpCount})</span>
           </button>
 
           <button
@@ -119,7 +137,7 @@ export function App() {
             }`}
           >
             <CalendarIcon className="w-4 h-4" />
-            <span>Generatore Singolo Promemoria</span>
+            <span>Generatore Rapido Singolo</span>
           </button>
         </div>
 
@@ -143,6 +161,8 @@ export function App() {
               onDeleteDocument={handleDeleteDocument}
             />
           </div>
+        ) : activeTab === 'timeline' ? (
+          <ClinicalTimeline documents={documents} />
         ) : (
           /* Manual Generator Tab */
           <div className="bg-white rounded-3xl border border-slate-200 p-6 shadow-sm max-w-2xl mx-auto space-y-4">
