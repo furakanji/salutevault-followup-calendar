@@ -2,12 +2,9 @@ import { ClinicalExtraction, PatientZeroDocument } from '../types/clinical';
 import Tesseract from 'tesseract.js';
 import * as pdfjsLib from 'pdfjs-dist';
 
-// Configura il worker locale per pdfjs-dist
+// Configura il worker per pdfjs-dist
 pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.mjs`;
 
-/**
- * Legge file di testo in formato stringa
- */
 export async function readTextFile(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -17,9 +14,6 @@ export async function readTextFile(file: File): Promise<string> {
   });
 }
 
-/**
- * Genera preview URL (DataURL o ObjectURL) per immagini e PDF
- */
 export async function readFileDataUrl(file: File): Promise<string> {
   return new Promise((resolve) => {
     const reader = new FileReader();
@@ -29,9 +23,6 @@ export async function readFileDataUrl(file: File): Promise<string> {
   });
 }
 
-/**
- * Esegue OCR nel browser (100% client-side) su foto o scansioni di referti
- */
 export async function performClientSideOCR(
   file: File,
   onProgress?: (progress: number) => void
@@ -55,9 +46,6 @@ export async function performClientSideOCR(
   }
 }
 
-/**
- * Estrae testo da PDF pagina per pagina nel browser
- */
 export async function extractTextFromPDF(file: File): Promise<string> {
   try {
     const arrayBuffer = await file.arrayBuffer();
@@ -80,9 +68,6 @@ export async function extractTextFromPDF(file: File): Promise<string> {
   }
 }
 
-/**
- * Estrattore clinico euristico per identificare patologie, date e follow-up automatici
- */
 export function extractClinicalInfo(fileName: string, extractedText: string): ClinicalExtraction {
   const fullText = `${fileName} ${extractedText}`;
   const lowerText = fullText.toLowerCase();
@@ -91,7 +76,6 @@ export function extractClinicalInfo(fileName: string, extractedText: string): Cl
   let category = 'Documento Clinico';
   const findings: string[] = [];
 
-  // Determinazione tipo documento
   if (/sangue|emocromo|glicata|colesterolo|urine|laboratorio|analisi|ematocrito|hba1c|sideremia|creatinina|got|gpt|alt|ast/.test(lowerText)) {
     docType = 'esame_sangue';
     category = 'Esami di Laboratorio';
@@ -120,7 +104,6 @@ export function extractClinicalInfo(fileName: string, extractedText: string): Cl
     findings.push('Valutazione clinica');
   }
 
-  // Estrazione struttura sanitaria
   let facility = 'Presidio Ospedaliero / Medico Curante';
   if (/san raffaele|raffaele/.test(lowerText)) facility = 'Ospedale San Raffaele';
   else if (/humanitas/.test(lowerText)) facility = 'Istituto Clinico Humanitas';
@@ -129,16 +112,15 @@ export function extractClinicalInfo(fileName: string, extractedText: string): Cl
   else if (/fatebenefratelli|sacco/.test(lowerText)) facility = 'ASST Fatebenefratelli Sacco';
   else if (/asl|ats|asst/.test(lowerText)) facility = 'Poliambulatorio Territoriale ASST';
 
-  // Calcolo follow-up proattivo in base al contenuto reale
   let suggestedFollowUp: ClinicalExtraction['suggestedFollowUp'] | undefined;
   
   const targetDate = new Date();
   if (docType === 'esame_sangue') {
-    targetDate.setMonth(targetDate.getMonth() + 3); // esami a 3 mesi
+    targetDate.setMonth(targetDate.getMonth() + 3);
   } else if (docType === 'referto_visita' || docType === 'dimissione') {
-    targetDate.setMonth(targetDate.getMonth() + 6); // controllo a 6 mesi
+    targetDate.setMonth(targetDate.getMonth() + 6);
   } else {
-    targetDate.setMonth(targetDate.getMonth() + 12); // controllo annuale
+    targetDate.setMonth(targetDate.getMonth() + 12);
   }
   const dueDateISO = targetDate.toISOString().slice(0, 10);
 
@@ -177,12 +159,6 @@ export function extractClinicalInfo(fileName: string, extractedText: string): Cl
   };
 }
 
-/**
- * Processa qualsiasi file reale caricato:
- * - Testo (.txt, .md, .csv): lettura istantanea
- * - Immagini (.jpg, .png, .webp): anteprima grafica + OCR per estrarre il testo
- * - PDF: estrazione testo nativo + indicizzazione
- */
 export async function processUploadedFile(
   file: File,
   onProgress?: (msg: string) => void
@@ -199,9 +175,9 @@ export async function processUploadedFile(
     rawExtractedText = await readTextFile(file);
   } else if (isImage) {
     previewUrl = await readFileDataUrl(file);
-    if (onProgress) onProgress(`Scansione OCR in corso su foto: ${file.name}...`);
+    if (onProgress) onProgress(`Scansione OCR su foto: ${file.name}...`);
     rawExtractedText = await performClientSideOCR(file, (p) => {
-      if (onProgress) onProgress(`OCR su ${file.name}: ${p}% completato`);
+      if (onProgress) onProgress(`OCR su ${file.name}: ${p}%`);
     });
   } else if (isPdf) {
     if (onProgress) onProgress(`Analisi PDF: ${file.name}...`);
@@ -225,6 +201,60 @@ export async function processUploadedFile(
     contentSnippet: snippet,
     rawText: rawExtractedText,
     previewUrl,
+    pageUrls: previewUrl ? [previewUrl] : [],
+    pageCount: 1,
+    extraction
+  };
+}
+
+/**
+ * Elabora un gruppo di immagini (es. 4 foto di un unico referto clinico multipagina)
+ * unendo il testo estratto da tutte le pagine ed estraendo un'unica diagnosi e un unico follow-up.
+ */
+export async function processMultiPageReport(
+  files: File[],
+  customTitle?: string,
+  onProgress?: (msg: string) => void
+): Promise<PatientZeroDocument> {
+  // Ordina le foto per nome file alfabetico/numerico naturale
+  const sortedFiles = [...files].sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+  );
+
+  const pageUrls: string[] = [];
+  const pageTexts: string[] = [];
+  let totalSize = 0;
+
+  for (let i = 0; i < sortedFiles.length; i++) {
+    const f = sortedFiles[i];
+    totalSize += f.size;
+    if (onProgress) onProgress(`Scansione OCR pagina ${i + 1}/${sortedFiles.length} (${f.name})...`);
+
+    const dataUrl = await readFileDataUrl(f);
+    pageUrls.push(dataUrl);
+
+    const ocrText = await performClientSideOCR(f, (p) => {
+      if (onProgress) onProgress(`OCR Pagina ${i + 1}/${sortedFiles.length}: ${p}%`);
+    });
+    pageTexts.push(`--- Pagina ${i + 1} (${f.name}) ---\n${ocrText.trim()}`);
+  }
+
+  const combinedRawText = pageTexts.join('\n\n');
+  const docName = customTitle?.trim() || `Referto Multipagina (${sortedFiles.length} foto)`;
+  const extraction = extractClinicalInfo(docName, combinedRawText);
+  const snippet = combinedRawText.slice(0, 500) || `Referto clinico di ${sortedFiles.length} pagine acquisito.`;
+
+  return {
+    id: `multipool-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    name: docName,
+    size: totalSize,
+    type: 'image/multi-page',
+    uploadedAt: new Date().toISOString(),
+    contentSnippet: snippet,
+    rawText: combinedRawText,
+    previewUrl: pageUrls[0],
+    pageUrls,
+    pageCount: sortedFiles.length,
     extraction
   };
 }

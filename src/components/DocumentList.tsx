@@ -133,6 +133,11 @@ export const DocumentList: React.FC<DocumentListProps> = ({ documents, onDeleteD
                       <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${getBadgeColor(doc.extraction.documentType)}`}>
                         {doc.extraction.category}
                       </span>
+                      {doc.pageCount && doc.pageCount > 1 && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                          {doc.pageCount} Pagine / Foto
+                        </span>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400 mt-1">
@@ -241,16 +246,30 @@ export const DocumentList: React.FC<DocumentListProps> = ({ documents, onDeleteD
             </div>
 
             <div className="p-6 overflow-y-auto space-y-4 text-xs">
-              {selectedDoc.previewUrl && (
+              {selectedDoc.pageUrls && selectedDoc.pageUrls.length > 0 ? (
+                <div>
+                  <h5 className="font-semibold text-slate-700 mb-2">
+                    Foto / Scansioni collegate ({selectedDoc.pageUrls.length} pagine):
+                  </h5>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    {selectedDoc.pageUrls.map((url, idx) => (
+                      <div key={idx} className="rounded-xl overflow-hidden border border-slate-200 bg-slate-50 flex flex-col items-center p-1">
+                        <img src={url} alt={`Pagina ${idx + 1}`} className="max-h-36 object-contain rounded-lg" />
+                        <span className="text-[10px] font-bold text-slate-500 mt-1">Pagina {idx + 1}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : selectedDoc.previewUrl ? (
                 <div className="rounded-xl overflow-hidden border border-slate-200 max-h-80 flex items-center justify-center bg-slate-50">
                   <img src={selectedDoc.previewUrl} alt={selectedDoc.name} className="max-h-80 object-contain" />
                 </div>
-              )}
+              ) : null}
 
               <div>
-                <h5 className="font-semibold text-slate-700 mb-1">Contenuto Testuale Estratto:</h5>
-                <pre className="p-4 bg-slate-50 rounded-xl font-mono text-[11px] text-slate-700 whitespace-pre-wrap leading-relaxed border border-slate-200">
-                  {selectedDoc.contentSnippet}
+                <h5 className="font-semibold text-slate-700 mb-1">Testo Completo Estratto (OCR Cumulativo):</h5>
+                <pre className="p-4 bg-slate-50 rounded-xl font-mono text-[11px] text-slate-700 whitespace-pre-wrap leading-relaxed border border-slate-200 max-h-60 overflow-y-auto">
+                  {selectedDoc.rawText || selectedDoc.contentSnippet}
                 </pre>
               </div>
             </div>

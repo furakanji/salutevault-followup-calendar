@@ -17,11 +17,13 @@ export interface PatientZeroDocument {
   id: string;
   name: string;
   size: number;
-  type: string; // 'application/pdf', 'image/*', 'text/plain', etc.
+  type: string;
   uploadedAt: string;
   contentSnippet: string;
   rawText?: string;
   previewUrl?: string;
+  pageUrls?: string[];
+  pageCount?: number;
   extraction: ClinicalExtraction;
 }
 
