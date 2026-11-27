@@ -24,14 +24,14 @@ export function App() {
   const [documents, setDocuments] = useState<PatientZeroDocument[]>([]);
   const [activeTab, setActiveTab] = useState<'cartella' | 'timeline' | 'manuale'>('cartella');
 
-  // Stato per il creatore manuale rapido
+  // Stato per il creatore manuale rapido (inizialmente vuoto)
   const [manualEvent, setManualEvent] = useState({
-    title: 'Visita Diabetologica di Controllo',
-    description: 'Controllo emoglobina glicata e piano terapeutico.',
-    dueDateISO: '2027-01-15',
-    startTime: '10:00',
-    endTime: '10:45',
-    location: 'Ospedale San Raffaele - Ambulatorio 4',
+    title: '',
+    description: '',
+    dueDateISO: new Date().toISOString().slice(0, 10),
+    startTime: '09:00',
+    endTime: '09:30',
+    location: '',
     timeZone: 'Europe/Rome'
   });
 
