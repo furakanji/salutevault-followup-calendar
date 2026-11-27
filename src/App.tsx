@@ -35,10 +35,22 @@ export function App() {
     timeZone: 'Europe/Rome'
   });
 
-  // Caricamento iniziale da IndexedDB
+  // Caricamento iniziale da IndexedDB con reset pulito di vecchi residui mock
   useEffect(() => {
     async function loadData() {
-      const p = await getPatientProfile();
+      let p = await getPatientProfile();
+      // Se il profilo nel browser conteneva ancora la stringa mock "(Uomo, 64 anni)" da versioni precedenti
+      if (p.nomeAnonimizzato.includes('64') || p.nomeAnonimizzato.includes('Uomo') || p.nomeAnonimizzato.includes('In attesa')) {
+        p = {
+          ...p,
+          nomeAnonimizzato: 'Paziente Zero',
+          dataNascitaPresunta: '',
+          patologieNote: [],
+          allergie: []
+        };
+        const db = await import('./services/db');
+        await db.updatePatientProfile(p);
+      }
       const docs = await getAllDocuments();
       setProfile(p);
       setDocuments(docs);
