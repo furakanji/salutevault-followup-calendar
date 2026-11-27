@@ -1,5 +1,5 @@
 import React from 'react';
-import { User, ShieldAlert, HeartPulse, Trash2 } from 'lucide-react';
+import { User, HeartPulse, Trash2, ShieldCheck } from 'lucide-react';
 import { PatientZeroProfile } from '../types/clinical';
 
 interface PatientHeaderProps {
@@ -10,7 +10,7 @@ interface PatientHeaderProps {
 
 export const PatientHeader: React.FC<PatientHeaderProps> = ({ profile, documentCount, onClearDatabase }) => {
   return (
-    <div className="bg-white rounded-3xl border border-slate-200 p-6 shadow-sm space-y-5">
+    <div className="bg-white rounded-3xl border border-slate-200 p-6 shadow-sm space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-4">
           <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-blue-600 to-indigo-700 flex items-center justify-center text-white shadow-md">
@@ -24,59 +24,54 @@ export const PatientHeader: React.FC<PatientHeaderProps> = ({ profile, documentC
               </span>
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
-              Data di nascita: <strong>{profile.dataNascitaPresunta}</strong> • Fascicolo Sanitario Elettronico (FSE / PHR)
+              Fascicolo Sanitario Elettronico Locale (IndexedDB) • Nessun dato inviato a server terzi
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-4">
           <div className="text-right">
-            <span className="text-xs text-slate-400 block">Documenti Archiviati</span>
-            <span className="text-lg font-extrabold text-blue-600">{documentCount}</span>
+            <span className="text-xs text-slate-400 block">Documenti Originali Archiviati</span>
+            <span className="text-xl font-black text-blue-600">{documentCount}</span>
           </div>
-          <button
-            type="button"
-            onClick={onClearDatabase}
-            className="p-2 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-xl transition-colors"
-            title="Svuota database locale"
-          >
-            <Trash2 className="w-4 h-4" />
-          </button>
+          {documentCount > 0 && (
+            <button
+              type="button"
+              onClick={onClearDatabase}
+              className="p-2 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-xl transition-colors"
+              title="Svuota completamente il database"
+            >
+              <Trash2 className="w-4 h-4" />
+            </button>
+          )}
         </div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-slate-100 text-xs">
-        {/* Patologie Note */}
+      {/* Box Privacy & Garanzie */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-3 border-t border-slate-100 text-xs">
         <div className="flex items-start gap-3 p-3 bg-slate-50/80 rounded-2xl border border-slate-100">
-          <div className="p-2 bg-blue-100 text-blue-600 rounded-xl">
-            <HeartPulse className="w-4 h-4" />
+          <div className="p-2 bg-blue-100 text-blue-600 rounded-xl shrink-0">
+            <ShieldCheck className="w-4 h-4" />
           </div>
           <div>
-            <span className="font-semibold text-slate-700 block mb-1">Quadro Clinico & Patologie Note</span>
-            <div className="flex flex-wrap gap-1.5">
-              {profile.patologieNote.map((pat, idx) => (
-                <span key={idx} className="px-2 py-0.5 rounded-md bg-white text-slate-700 border border-slate-200 text-[11px]">
-                  {pat}
-                </span>
-              ))}
-            </div>
+            <span className="font-semibold text-slate-800 block mb-0.5">Scansione & OCR On-Device</span>
+            <p className="text-slate-500 text-[11px] leading-relaxed">
+              Le foto scattate e i file PDF vengono letti dal motore OCR (Tesseract WebAssembly) direttamente nel browser. I tuoi dati sanitari non lasciano mai il tuo dispositivo.
+            </p>
           </div>
         </div>
 
-        {/* Allergie e Allarmi */}
-        <div className="flex items-start gap-3 p-3 bg-red-50/60 rounded-2xl border border-red-100">
-          <div className="p-2 bg-red-100 text-red-600 rounded-xl">
-            <ShieldAlert className="w-4 h-4" />
+        <div className="flex items-start gap-3 p-3 bg-slate-50/80 rounded-2xl border border-slate-100">
+          <div className="p-2 bg-emerald-100 text-emerald-700 rounded-xl shrink-0">
+            <HeartPulse className="w-4 h-4" />
           </div>
           <div>
-            <span className="font-semibold text-red-800 block mb-1">Allergie & Reazioni Avverse Note</span>
-            <div className="flex flex-wrap gap-1.5">
-              {profile.allergie.map((all, idx) => (
-                <span key={idx} className="px-2 py-0.5 rounded-md bg-white text-red-700 border border-red-200 text-[11px] font-medium">
-                  ⚠️ {all}
-                </span>
-              ))}
-            </div>
+            <span className="font-semibold text-slate-800 block mb-0.5">Database Paziente Zero Vuoto</span>
+            <p className="text-slate-500 text-[11px] leading-relaxed">
+              {documentCount === 0
+                ? "Il database è attualmente pulito e pronto ad accogliere i tuoi referti clinici originali."
+                : `Sono presenti ${documentCount} documenti originali indicizzati nel database.`}
+            </p>
           </div>
         </div>
       </div>

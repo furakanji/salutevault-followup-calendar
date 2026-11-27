@@ -64,11 +64,11 @@ export async function clearAllDocuments(): Promise<void> {
 
 export const DEFAULT_PATIENT_ZERO: PatientZeroProfile = {
   id: 'patient-zero-001',
-  codicePaziente: 'SV-PZ-2026-001',
-  nomeAnonimizzato: 'Paziente Zero (Uomo, 64 anni)',
-  dataNascitaPresunta: '1962-05-14',
-  patologieNote: ['Ipertensione arteriosa essenziale', 'Diabete Mellito Tipo 2', 'Dislipidemia'],
-  allergie: ['Penicillina (reazione orticarioide)', 'FANS (gastralgia severa)'],
+  codicePaziente: 'SV-PZ-001',
+  nomeAnonimizzato: 'Paziente Zero (In attesa di documenti)',
+  dataNascitaPresunta: 'Non indicata',
+  patologieNote: [],
+  allergie: [],
   documentCount: 0,
   updatedAt: new Date().toISOString()
 };

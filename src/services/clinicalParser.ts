@@ -1,4 +1,9 @@
 import { ClinicalExtraction, PatientZeroDocument } from '../types/clinical';
+import Tesseract from 'tesseract.js';
+import * as pdfjsLib from 'pdfjs-dist';
+
+// Configura il worker locale per pdfjs-dist
+pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.mjs`;
 
 /**
  * Legge file di testo in formato stringa
@@ -25,29 +30,81 @@ export async function readFileDataUrl(file: File): Promise<string> {
 }
 
 /**
+ * Esegue OCR nel browser (100% client-side) su foto o scansioni di referti
+ */
+export async function performClientSideOCR(
+  file: File,
+  onProgress?: (progress: number) => void
+): Promise<string> {
+  try {
+    const { data: { text } } = await Tesseract.recognize(
+      file,
+      'ita+eng',
+      {
+        logger: (m) => {
+          if (m.status === 'recognizing text' && onProgress && typeof m.progress === 'number') {
+            onProgress(Math.round(m.progress * 100));
+          }
+        }
+      }
+    );
+    return text || '';
+  } catch (err) {
+    console.error('Errore durante OCR:', err);
+    return '';
+  }
+}
+
+/**
+ * Estrae testo da PDF pagina per pagina nel browser
+ */
+export async function extractTextFromPDF(file: File): Promise<string> {
+  try {
+    const arrayBuffer = await file.arrayBuffer();
+    const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
+    const pdf = await loadingTask.promise;
+    let fullText = '';
+
+    for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
+      const page = await pdf.getPage(pageNum);
+      const textContent = await page.getTextContent();
+      const pageText = textContent.items
+        .map((item: any) => item.str || '')
+        .join(' ');
+      fullText += `--- Pagina ${pageNum} ---\n${pageText}\n\n`;
+    }
+    return fullText;
+  } catch (err) {
+    console.warn('Estrazione testo nativo PDF fallita, fallback:', err);
+    return '';
+  }
+}
+
+/**
  * Estrattore clinico euristico per identificare patologie, date e follow-up automatici
  */
-export function extractClinicalInfo(fileName: string, textSnippet: string): ClinicalExtraction {
-  const lowerText = `${fileName} ${textSnippet}`.toLowerCase();
+export function extractClinicalInfo(fileName: string, extractedText: string): ClinicalExtraction {
+  const fullText = `${fileName} ${extractedText}`;
+  const lowerText = fullText.toLowerCase();
   
   let docType: ClinicalExtraction['documentType'] = 'altro';
   let category = 'Documento Clinico';
   const findings: string[] = [];
 
   // Determinazione tipo documento
-  if (/sangue|emocromo|glicata|colesterolo|urine|laboratorio|analisi|ematocrito|hba1c/.test(lowerText)) {
+  if (/sangue|emocromo|glicata|colesterolo|urine|laboratorio|analisi|ematocrito|hba1c|sideremia|creatinina|got|gpt|alt|ast/.test(lowerText)) {
     docType = 'esame_sangue';
     category = 'Esami di Laboratorio';
-    if (/glicata|hba1c|diabete/.test(lowerText)) findings.push('Parametri glicometabolici (HbA1c)');
-    if (/colesterolo|trigliceridi|ldl|hdl/.test(lowerText)) findings.push('Profilo lipidico / Dislipidemia');
-    if (/creatinina|azotemia|gfr|egfr/.test(lowerText)) findings.push('Funzionalità renale (Creatinina/eGFR)');
+    if (/glicata|hba1c|glicemia|diabete/.test(lowerText)) findings.push('Parametri glicometabolici (Glicemia / HbA1c)');
+    if (/colesterolo|trigliceridi|ldl|hdl/.test(lowerText)) findings.push('Profilo lipidico');
+    if (/creatinina|azotemia|gfr|egfr/.test(lowerText)) findings.push('Funzionalità renale (Creatinina)');
     if (/ferro|ferritina|sideremia/.test(lowerText)) findings.push('Assetto marziale');
-  } else if (/cardio|ecg|holter|ecocardiogramma|ipertensione|cuore|pressione/.test(lowerText)) {
+  } else if (/cardio|ecg|holter|ecocardiogramma|ipertensione|cuore|pressione|eiezione|ritmo sinusale/.test(lowerText)) {
     docType = 'referto_visita';
     category = 'Cardiologia & Circolazione';
     findings.push('Pressione arteriosa / ECG');
     if (/frazione di eiezione|ipertrofia|ventricol/.test(lowerText)) findings.push('Reperto morfologico cardiaco');
-  } else if (/risonanza|rmn|tac|radiografia|rx|ecografia|imaging/.test(lowerText)) {
+  } else if (/risonanza|rmn|tac|radiografia|rx|ecografia|imaging|tc/.test(lowerText)) {
     docType = 'imaging';
     category = 'Diagnostica per Immagini';
     findings.push('Indagine strumentale');
@@ -55,26 +112,26 @@ export function extractClinicalInfo(fileName: string, textSnippet: string): Clin
     docType = 'dimissione';
     category = 'Lettera di Dimissione / Ricovero';
     findings.push('Sintesi di degenza ospedaliera');
-  } else if (/ricetta|prescrizione|farmaco|posologia|terapia/.test(lowerText)) {
+  } else if (/ricetta|prescrizione|farmaco|posologia|terapia|cps|cpr|mg|die/.test(lowerText)) {
     docType = 'prescrizione';
     category = 'Terapia Farmacologica';
     findings.push('Piano terapeutico prescritto');
   } else {
-    findings.push('Valutazione clinica generale');
+    findings.push('Valutazione clinica');
   }
 
   // Estrazione struttura sanitaria
-  let facility = 'Presidio Ospedaliero / Poliambulatorio';
+  let facility = 'Presidio Ospedaliero / Medico Curante';
   if (/san raffaele|raffaele/.test(lowerText)) facility = 'Ospedale San Raffaele';
   else if (/humanitas/.test(lowerText)) facility = 'Istituto Clinico Humanitas';
-  else if (/niguarda/.test(lowerText)) facility = 'ASST Grande Ospedale Metropolitano Niguarda';
+  else if (/niguarda/.test(lowerText)) facility = 'ASST Niguarda';
   else if (/policlinico/.test(lowerText)) facility = 'Policlinico di Milano';
   else if (/fatebenefratelli|sacco/.test(lowerText)) facility = 'ASST Fatebenefratelli Sacco';
+  else if (/asl|ats|asst/.test(lowerText)) facility = 'Poliambulatorio Territoriale ASST';
 
-  // Calcolo follow-up proattivo
+  // Calcolo follow-up proattivo in base al contenuto reale
   let suggestedFollowUp: ClinicalExtraction['suggestedFollowUp'] | undefined;
   
-  // Calcolo data futura a 3 o 6 mesi
   const targetDate = new Date();
   if (docType === 'esame_sangue') {
     targetDate.setMonth(targetDate.getMonth() + 3); // esami a 3 mesi
@@ -87,8 +144,8 @@ export function extractClinicalInfo(fileName: string, textSnippet: string): Clin
 
   if (docType === 'esame_sangue') {
     suggestedFollowUp = {
-      title: 'Ripetizione Esami Ematochimici & Controllo Glicata',
-      description: 'Controllo glicata HbA1c, assetto lipidico e funzionalità renale con il medico curante.',
+      title: 'Controllo Esami Ematochimici',
+      description: `Ripetizione esami di laboratorio e controllo con il medico curante.\nDocumento analizzato: ${fileName}`,
       dueDateISO,
       location: facility,
       timingNotice: 'Consigliato a 3 mesi'
@@ -96,15 +153,15 @@ export function extractClinicalInfo(fileName: string, textSnippet: string): Clin
   } else if (docType === 'referto_visita') {
     suggestedFollowUp = {
       title: 'Visita Specialistica di Controllo',
-      description: 'Rivalutazione clinica, controllo parametri vitali e verifica efficacia terapia impostata.',
+      description: `Rivalutazione clinica e verifica terapia.\nDocumento analizzato: ${fileName}`,
       dueDateISO,
       location: facility,
       timingNotice: 'Consigliato a 6 mesi'
     };
   } else if (docType === 'imaging') {
     suggestedFollowUp = {
-      title: 'Controllo Follow-up Radiologico / Imaging',
-      description: 'Monitoraggio strumentale per confronto con indagini precedenti.',
+      title: 'Controllo Follow-up Imaging',
+      description: `Monitoraggio strumentale di controllo.\nDocumento analizzato: ${fileName}`,
       dueDateISO,
       location: facility,
       timingNotice: 'Consigliato a 12 mesi'
@@ -121,37 +178,43 @@ export function extractClinicalInfo(fileName: string, textSnippet: string): Clin
 }
 
 /**
- * Processa un singolo file caricato (Testo, Immagine, PDF)
+ * Processa qualsiasi file reale caricato:
+ * - Testo (.txt, .md, .csv): lettura istantanea
+ * - Immagini (.jpg, .png, .webp): anteprima grafica + OCR per estrarre il testo
+ * - PDF: estrazione testo nativo + indicizzazione
  */
-export async function processUploadedFile(file: File): Promise<PatientZeroDocument> {
+export async function processUploadedFile(
+  file: File,
+  onProgress?: (msg: string) => void
+): Promise<PatientZeroDocument> {
   const isText = file.type.startsWith('text/') || /\.(txt|md|csv|json)$/i.test(file.name);
   const isImage = file.type.startsWith('image/');
   const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
 
-  let snippet = '';
+  let rawExtractedText = '';
   let previewUrl: string | undefined;
 
   if (isText) {
-    try {
-      const text = await readTextFile(file);
-      snippet = text.slice(0, 300);
-    } catch {
-      snippet = `File di testo: ${file.name}`;
-    }
+    if (onProgress) onProgress(`Lettura file di testo: ${file.name}...`);
+    rawExtractedText = await readTextFile(file);
   } else if (isImage) {
-    try {
-      previewUrl = await readFileDataUrl(file);
-      snippet = `Documento fotografico / Scansione (${file.type})`;
-    } catch {
-      snippet = `Immagine: ${file.name}`;
-    }
+    previewUrl = await readFileDataUrl(file);
+    if (onProgress) onProgress(`Scansione OCR in corso su foto: ${file.name}...`);
+    rawExtractedText = await performClientSideOCR(file, (p) => {
+      if (onProgress) onProgress(`OCR su ${file.name}: ${p}% completato`);
+    });
   } else if (isPdf) {
-    snippet = `Documento PDF clinico (${Math.round(file.size / 1024)} KB)`;
+    if (onProgress) onProgress(`Analisi PDF: ${file.name}...`);
+    rawExtractedText = await extractTextFromPDF(file);
+    if (!rawExtractedText.trim()) {
+      rawExtractedText = `Documento PDF scannerizzato (${Math.round(file.size / 1024)} KB)`;
+    }
   } else {
-    snippet = `Documento ${file.name} (${file.type || 'file generico'})`;
+    rawExtractedText = `File: ${file.name}`;
   }
 
-  const extraction = extractClinicalInfo(file.name, snippet);
+  const snippet = rawExtractedText.trim().slice(0, 450) || `Documento ${file.name} acquisito.`;
+  const extraction = extractClinicalInfo(file.name, rawExtractedText);
 
   return {
     id: `doc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -160,6 +223,7 @@ export async function processUploadedFile(file: File): Promise<PatientZeroDocume
     type: file.type || 'application/octet-stream',
     uploadedAt: new Date().toISOString(),
     contentSnippet: snippet,
+    rawText: rawExtractedText,
     previewUrl,
     extraction
   };
