@@ -1,56 +1,70 @@
 import { PatientZeroProfile, PatientZeroDocument, ClinicalExtraction } from '../types/clinical';
 
 /**
+ * Pulisce il testo e normalizza gli a-capo e spazi multipli
+ */
+function cleanText(text: string): string {
+  return text.replace(/\r\n/g, '\n').replace(/[ \t]+/g, ' ');
+}
+
+/**
  * Analizza il testo estratto da un referto clinico con espressioni regolari avanzate
  * ed estrae dati anagrafici, parametri vitali, diagnosi, allergie e terapie.
  */
 export function extractStructuredPatientData(text: string): NonNullable<ClinicalExtraction['extractedPatientData']> {
   const extracted: NonNullable<ClinicalExtraction['extractedPatientData']> = {};
+  if (!text || text.trim().length === 0) return extracted;
+
+  const normalized = cleanText(text);
 
   // 1. Dati anagrafici (Paziente / Nome)
-  const nameMatch = /(?:paziente|sig(?:ra|\.?)|paz\.?|assistito\/a?|nominativo)\s*[:\-]?\s*([A-ZÀ-Ú][a-zà-ú]{2,}(?:\s+[A-ZÀ-Ú][a-zà-ú]{2,}){1,3})/i.exec(text);
-  if (nameMatch && !/san raffaele|humanitas|ospedale|poliambulatorio|medico|dott/i.test(nameMatch[1])) {
-    extracted.nome = nameMatch[1].trim();
+  // Cerca pattern tipo: "Paziente: Mario Rossi", "Nome: Mario Rossi", "Sig. Mario Rossi"
+  const nameMatch = /(?:paziente|sig(?:ra|\.?)|paz\.?|assistito\/a?|nominativo|nome e cognome|cognome e nome)\s*[:\-]?\s*([A-ZÀ-Ú][a-zà-ú]{1,}(?:\s+[A-ZÀ-Ú][a-zà-ú]{1,}){1,3})/i.exec(normalized);
+  if (nameMatch) {
+    const candidate = nameMatch[1].trim();
+    if (!/san raffaele|humanitas|ospedale|poliambulatorio|medico|dott|azienda|reparto|clinica|laboratorio/i.test(candidate)) {
+      extracted.nome = candidate;
+    }
   }
 
   // 2. Sesso ed Età
-  const sexMatch = /(?:sesso|genere)\s*[:\-]?\s*([MF])/i.exec(text);
+  const sexMatch = /(?:sesso|genere)\s*[:\-]?\s*([MF])/i.exec(normalized);
   if (sexMatch) {
     extracted.sesso = sexMatch[1].toUpperCase() as 'M' | 'F';
   }
 
-  const ageMatch = /(?:età|anni)\s*[:\-]?\s*(\d{1,2})\b/i.exec(text) || /\b(\d{1,2})\s*anni\b/i.exec(text);
+  const ageMatch = /(?:età|anni)\s*[:\-]?\s*(\d{1,2})\b/i.exec(normalized) || /\b(\d{1,2})\s*anni\b/i.exec(normalized);
   if (ageMatch) {
     const age = parseInt(ageMatch[1], 10);
     if (age > 0 && age < 120) extracted.eta = age;
   }
 
   // 3. Data di Nascita
-  const birthMatch = /(?:nato\/a\s+il|data\s+(?:di\s+)?nascita|d\.?n\.?)\s*[:\-]?\s*(\d{1,2}[\/\.\-]\d{1,2}[\/\.\-]\d{2,4})/i.exec(text);
+  const birthMatch = /(?:nato\/a\s+il|data\s+(?:di\s+)?nascita|d\.?n\.?)\s*[:\-]?\s*(\d{1,2}[\/\.\-]\d{1,2}[\/\.\-]\d{2,4})/i.exec(normalized);
   if (birthMatch) {
     extracted.dataNascita = birthMatch[1];
   }
 
   // 4. Codice Fiscale
-  const cfMatch = /\b([A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z])\b/i.exec(text);
+  const cfMatch = /\b([A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z])\b/i.exec(normalized);
   if (cfMatch) {
     extracted.codiceFiscale = cfMatch[1].toUpperCase();
   }
 
   // 5. Pressione Arteriosa (PA / Pressione)
-  const paMatch = /(?:p\.?a\.?|pressione(?: arteriosa)?)\s*[:\-]?\s*(\d{2,3}\s*[\/\-]\s*\d{2,3})\s*(?:mmhg)?/i.exec(text);
+  const paMatch = /(?:p\.?a\.?|pressione(?: arteriosa)?)\s*[:\-]?\s*(\d{2,3}\s*[\/\-]\s*\d{2,3})\s*(?:mmhg)?/i.exec(normalized);
   if (paMatch) {
     extracted.pressione = `${paMatch[1].replace(/\s+/g, '')} mmHg`;
   }
 
   // 6. Frequenza Cardiaca (FC)
-  const fcMatch = /(?:f\.?c\.?|frequenza(?: cardiaca)?)\s*[:\-]?\s*(\d{2,3})\s*(?:bpm|b\/min)?/i.exec(text);
+  const fcMatch = /(?:f\.?c\.?|frequenza(?: cardiaca)?)\s*[:\-]?\s*(\d{2,3})\s*(?:bpm|b\/min)?/i.exec(normalized);
   if (fcMatch) {
     extracted.frequenzaCardiaca = `${fcMatch[1]} bpm`;
   }
 
   // 7. Gruppo Sanguigno
-  const bloodMatch = /(?:gruppo(?: sanguigno)?)\s*[:\-]?\s*([0AB]{1,2}\s*(?:rh\s*)?[+\-]|positiv[oa]|negativ[oa])/i.exec(text);
+  const bloodMatch = /(?:gruppo(?: sanguigno)?)\s*[:\-]?\s*([0AB]{1,2}\s*(?:rh\s*)?[+\-]|positiv[oa]|negativ[oa])/i.exec(normalized);
   if (bloodMatch) {
     extracted.gruppoSanguigno = bloodMatch[1].trim().toUpperCase();
   }
@@ -67,20 +81,33 @@ export function extractStructuredPatientData(text: string): NonNullable<Clinical
     [/steatosi(?:\s+epatica)?/i, 'Steatosi epatica'],
     [/insufficienza\s+renale/i, 'Insufficienza renale'],
     [/ipotiroidismo/i, 'Ipotiroidismo'],
-    [/reflusso\s+gastroesofageo/i, 'Reflusso gastroesofageo'],
-    [/cardiopatia(?:\s+ischemica)?/i, 'Cardiopatia ischemica']
+    [/tiroidite/i, 'Tiroidite'],
+    [/gastrite|reflusso\s+gastroesofageo/i, 'Reflusso gastroesofageo / Gastrite'],
+    [/cardiopatia(?:\s+ischemica)?/i, 'Cardiopatia'],
+    [/artrosi|artrite/i, 'Artrosi / Artrite'],
+    [/anemia|carenza\s+ferro/i, 'Anemia']
   ];
 
   for (const [re, label] of patologieRegexes) {
-    if (re.test(text)) diagnosiSet.add(label);
+    if (re.test(normalized)) diagnosiSet.add(label);
   }
+
+  // Se trova sezioni "Diagnosi:" o "Quesito diagnostico:"
+  const diagBlockMatch = /(?:diagnosi|conclusioni|quesito\s+diagnostico)\s*[:\-]\s*([^\n\.\;]{4,80})/i.exec(normalized);
+  if (diagBlockMatch && diagBlockMatch[1]) {
+    const rawDiag = diagBlockMatch[1].trim();
+    if (rawDiag.length > 3 && !/nessuna|assente/i.test(rawDiag)) {
+      diagnosiSet.add(rawDiag);
+    }
+  }
+
   if (diagnosiSet.size > 0) extracted.diagnosi = Array.from(diagnosiSet);
 
   // 9. Farmaci e Terapie
   const farmaciSet = new Set<string>();
-  const farmaciRegex = /\b(ramipril|metformina|atorvastatina|cardioaspirina|bisoprololo|amlodipina|pantoprazolo|omeprazolo|losartan|eutirox|enoxaparina|lasix|furosemide|allopurinolo|sertralina)\b(?:\s+(\d+\s*(?:mg|mcg|g)))?/gi;
+  const farmaciRegex = /\b(ramipril|metformina|atorvastatina|simvastatina|rosuvastatina|cardioaspirina|aspirina|bisoprololo|nebivololo|atenololo|amlodipina|lercanidipina|pantoprazolo|omeprazolo|lansoprazolo|esomeprazolo|losartan|valsartan|olmesartan|candesartan|eutirox|levotiroxina|enoxaparina|eparina|lasix|furosemide|allopurinolo|sertralina|escitalopram|paracetamolo|tachipirina|augmentin|amoxicillina|ceftriaxone|delorazepam|xanax|lorazepam)\b(?:\s+(\d+\s*(?:mg|mcg|g)))?/gi;
   let fMatch: RegExpExecArray | null;
-  while ((fMatch = farmaciRegex.exec(text)) !== null) {
+  while ((fMatch = farmaciRegex.exec(normalized)) !== null) {
     const nomeFarmaco = fMatch[1].charAt(0).toUpperCase() + fMatch[1].slice(1).toLowerCase();
     const dosaggio = fMatch[2] ? ` ${fMatch[2]}` : '';
     farmaciSet.add(`${nomeFarmaco}${dosaggio}`);
@@ -89,18 +116,18 @@ export function extractStructuredPatientData(text: string): NonNullable<Clinical
 
   // 10. Allergie
   const allergieSet = new Set<string>();
-  if (/allergia|allergico|reazione avversa/i.test(text)) {
-    if (/penicillina|penicilline|amoxicillina/i.test(text)) allergieSet.add('Penicilline / Beta-lattamici');
-    if (/fans|ibuprofene|aspirina|acido acetilsalicilico/i.test(text)) allergieSet.add('FANS (Anti-infiammatori)');
-    if (/lattice|latex/i.test(text)) allergieSet.add('Lattice');
-    if (/mezzo di contrasto|mdc/i.test(text)) allergieSet.add('Mezzo di contrasto iodato');
-    if (/nichel/i.test(text)) allergieSet.add('Nichel');
+  if (/allergia|allergico|reazione avversa|intolleranza/i.test(normalized)) {
+    if (/penicillina|penicilline|amoxicillina/i.test(normalized)) allergieSet.add('Penicilline / Beta-lattamici');
+    if (/fans|ibuprofene|aspirina|acido acetilsalicilico|ketoprofene/i.test(normalized)) allergieSet.add('FANS (Anti-infiammatori)');
+    if (/lattice|latex/i.test(normalized)) allergieSet.add('Lattice');
+    if (/mezzo di contrasto|mdc/i.test(normalized)) allergieSet.add('Mezzo di contrasto iodato');
+    if (/nichel/i.test(normalized)) allergieSet.add('Nichel');
   }
   if (allergieSet.size > 0) extracted.allergie = Array.from(allergieSet);
 
   // 11. Medico di riferimento
-  const doctorMatch = /(?:dott(?:\.ssa|\.re|\.)?|dr\.?|prof\.?)\s+([A-ZÀ-Ú][a-zà-ú]{2,}(?:\s+[A-ZÀ-Ú][a-zà-ú]{2,}){1,2})/i.exec(text);
-  if (doctorMatch && !/san raffaele|humanitas|niguarda|ospedale/i.test(doctorMatch[1])) {
+  const doctorMatch = /(?:dott(?:\.ssa|\.re|\.)?|dr\.?|prof\.?)\s+([A-ZÀ-Ú][a-zà-ú]{2,}(?:\s+[A-ZÀ-Ú][a-zà-ú]{2,}){1,2})/i.exec(normalized);
+  if (doctorMatch && !/san raffaele|humanitas|niguarda|ospedale|laboratorio|servizio/i.test(doctorMatch[1])) {
     extracted.medico = `Dott. ${doctorMatch[1].trim()}`;
   }
 
@@ -144,7 +171,10 @@ export function compilePatientMedicalRecord(
 
   // Esamina ogni documento presente nel database
   for (const doc of documents) {
-    const ext = doc.extraction.extractedPatientData;
+    const fullDocText = `${doc.name} ${doc.rawText || ''} ${doc.contentSnippet || ''}`;
+    // Re-analizza sul testo intero del documento
+    const ext = doc.extraction.extractedPatientData || extractStructuredPatientData(fullDocText);
+
     if (ext) {
       if (!foundName && ext.nome) foundName = ext.nome;
       if (!foundGender && ext.sesso) foundGender = ext.sesso;
@@ -166,9 +196,12 @@ export function compilePatientMedicalRecord(
     }
   }
 
+  // Se nessun nome esplicito è stato identificato, assegna 'Paziente Zero'
+  const finalName = foundName || 'Paziente Zero';
+
   return {
     ...baseProfile,
-    nomeAnonimizzato: foundName ? `${foundName}` : 'Paziente Zero',
+    nomeAnonimizzato: finalName,
     sesso: foundGender || baseProfile.sesso || 'Non specificato',
     etaPresunta: foundAge || baseProfile.etaPresunta,
     dataNascitaPresunta: foundBirthDate || baseProfile.dataNascitaPresunta,

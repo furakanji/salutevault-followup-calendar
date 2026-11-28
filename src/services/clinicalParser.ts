@@ -3,8 +3,12 @@ import { extractStructuredPatientData } from './patientCompiler';
 import Tesseract from 'tesseract.js';
 import * as pdfjsLib from 'pdfjs-dist';
 
-// Configura il worker per pdfjs-dist
-pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.mjs`;
+// Configura il worker per pdfjs-dist con fallback CDN sicuro
+try {
+  pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.mjs`;
+} catch (e) {
+  console.warn('Configurazione worker pdfjs fallita:', e);
+}
 
 export async function readTextFile(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -24,33 +28,53 @@ export async function readFileDataUrl(file: File): Promise<string> {
   });
 }
 
+/**
+ * Esegue OCR nel browser con Tesseract.js scaricando il traineddata ita o eng
+ */
 export async function performClientSideOCR(
   file: File,
   onProgress?: (progress: number) => void
 ): Promise<string> {
   try {
-    const { data: { text } } = await Tesseract.recognize(
-      file,
-      'ita+eng',
-      {
+    const worker = await Tesseract.createWorker('ita+eng', 1, {
+      logger: (m) => {
+        if (m.status === 'recognizing text' && onProgress && typeof m.progress === 'number') {
+          onProgress(Math.round(m.progress * 100));
+        }
+      }
+    });
+
+    const ret = await worker.recognize(file);
+    await worker.terminate();
+    return ret.data.text || '';
+  } catch (err) {
+    console.warn('Errore OCR avanzato, tentativo di fallback standard:', err);
+    try {
+      const { data: { text } } = await Tesseract.recognize(file, 'ita', {
         logger: (m) => {
           if (m.status === 'recognizing text' && onProgress && typeof m.progress === 'number') {
             onProgress(Math.round(m.progress * 100));
           }
         }
-      }
-    );
-    return text || '';
-  } catch (err) {
-    console.error('Errore durante OCR:', err);
-    return '';
+      });
+      return text || '';
+    } catch (e) {
+      console.error('Fallback OCR fallito:', e);
+      return '';
+    }
   }
 }
 
+/**
+ * Estrae testo da PDF pagina per pagina nel browser
+ */
 export async function extractTextFromPDF(file: File): Promise<string> {
   try {
     const arrayBuffer = await file.arrayBuffer();
-    const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
+    const loadingTask = pdfjsLib.getDocument({
+      data: arrayBuffer,
+      useSystemFonts: true
+    });
     const pdf = await loadingTask.promise;
     let fullText = '';
 
@@ -64,7 +88,7 @@ export async function extractTextFromPDF(file: File): Promise<string> {
     }
     return fullText;
   } catch (err) {
-    console.warn('Estrazione testo nativo PDF fallita, fallback:', err);
+    console.warn('Estrazione testo nativo PDF non riuscita:', err);
     return '';
   }
 }
@@ -80,15 +104,14 @@ export function extractClinicalInfo(fileName: string, extractedText: string): Cl
   if (/sangue|emocromo|glicata|colesterolo|urine|laboratorio|analisi|ematocrito|hba1c|sideremia|creatinina|got|gpt|alt|ast/.test(lowerText)) {
     docType = 'esame_sangue';
     category = 'Esami di Laboratorio';
-    if (/glicata|hba1c|glicemia|diabete/.test(lowerText)) findings.push('Parametri glicometabolici (Glicemia / HbA1c)');
+    if (/glicata|hba1c|glicemia|diabete/.test(lowerText)) findings.push('Parametri glicometabolici');
     if (/colesterolo|trigliceridi|ldl|hdl/.test(lowerText)) findings.push('Profilo lipidico');
-    if (/creatinina|azotemia|gfr|egfr/.test(lowerText)) findings.push('Funzionalità renale (Creatinina)');
+    if (/creatinina|azotemia|gfr|egfr/.test(lowerText)) findings.push('Funzionalità renale');
     if (/ferro|ferritina|sideremia/.test(lowerText)) findings.push('Assetto marziale');
   } else if (/cardio|ecg|holter|ecocardiogramma|ipertensione|cuore|pressione|eiezione|ritmo sinusale/.test(lowerText)) {
     docType = 'referto_visita';
     category = 'Cardiologia & Circolazione';
-    findings.push('Pressione arteriosa / ECG');
-    if (/frazione di eiezione|ipertrofia|ventricol/.test(lowerText)) findings.push('Reperto morfologico cardiaco');
+    findings.push('Valutazione Cardiologica / ECG');
   } else if (/risonanza|rmn|tac|radiografia|rx|ecografia|imaging|tc/.test(lowerText)) {
     docType = 'imaging';
     category = 'Diagnostica per Immagini';
@@ -102,7 +125,7 @@ export function extractClinicalInfo(fileName: string, extractedText: string): Cl
     category = 'Terapia Farmacologica';
     findings.push('Piano terapeutico prescritto');
   } else {
-    findings.push('Valutazione clinica');
+    findings.push('Valutazione clinica generale');
   }
 
   let facility = 'Presidio Ospedaliero / Medico Curante';
@@ -125,31 +148,19 @@ export function extractClinicalInfo(fileName: string, extractedText: string): Cl
   }
   const dueDateISO = targetDate.toISOString().slice(0, 10);
 
-  if (docType === 'esame_sangue') {
-    suggestedFollowUp = {
-      title: 'Controllo Esami Ematochimici',
-      description: `Ripetizione esami di laboratorio e controllo con il medico curante.\nDocumento analizzato: ${fileName}`,
-      dueDateISO,
-      location: facility,
-      timingNotice: 'Consigliato a 3 mesi'
-    };
-  } else if (docType === 'referto_visita') {
-    suggestedFollowUp = {
-      title: 'Visita Specialistica di Controllo',
-      description: `Rivalutazione clinica e verifica terapia.\nDocumento analizzato: ${fileName}`,
-      dueDateISO,
-      location: facility,
-      timingNotice: 'Consigliato a 6 mesi'
-    };
-  } else if (docType === 'imaging') {
-    suggestedFollowUp = {
-      title: 'Controllo Follow-up Imaging',
-      description: `Monitoraggio strumentale di controllo.\nDocumento analizzato: ${fileName}`,
-      dueDateISO,
-      location: facility,
-      timingNotice: 'Consigliato a 12 mesi'
-    };
-  }
+  suggestedFollowUp = {
+    title: docType === 'esame_sangue'
+      ? 'Controllo Esami Ematochimici'
+      : docType === 'referto_visita'
+      ? 'Visita Specialistica di Controllo'
+      : docType === 'imaging'
+      ? 'Controllo Follow-up Imaging'
+      : 'Rivalutazione Clinica Periodica',
+    description: `Controllo programmato in base al referto: ${fileName}`,
+    dueDateISO,
+    location: facility,
+    timingNotice: docType === 'esame_sangue' ? 'A 3 mesi' : docType === 'imaging' ? 'A 12 mesi' : 'A 6 mesi'
+  };
 
   const extractedPatientData = extractStructuredPatientData(fullText);
 
@@ -179,18 +190,22 @@ export async function processUploadedFile(
     rawExtractedText = await readTextFile(file);
   } else if (isImage) {
     previewUrl = await readFileDataUrl(file);
-    if (onProgress) onProgress(`Scansione OCR su foto: ${file.name}...`);
+    if (onProgress) onProgress(`Avvio scansione OCR su foto: ${file.name}...`);
     rawExtractedText = await performClientSideOCR(file, (p) => {
-      if (onProgress) onProgress(`OCR su ${file.name}: ${p}%`);
+      if (onProgress) onProgress(`Scansione OCR su ${file.name}: ${p}% completato`);
     });
+    if (!rawExtractedText.trim()) {
+      rawExtractedText = `Scansione foto completata per ${file.name}.`;
+    }
   } else if (isPdf) {
-    if (onProgress) onProgress(`Analisi PDF: ${file.name}...`);
+    previewUrl = await readFileDataUrl(file);
+    if (onProgress) onProgress(`Analisi testo PDF: ${file.name}...`);
     rawExtractedText = await extractTextFromPDF(file);
     if (!rawExtractedText.trim()) {
-      rawExtractedText = `Documento PDF scannerizzato (${Math.round(file.size / 1024)} KB)`;
+      rawExtractedText = `Referto PDF: ${file.name}`;
     }
   } else {
-    rawExtractedText = `File: ${file.name}`;
+    rawExtractedText = `File acquisito: ${file.name}`;
   }
 
   const snippet = rawExtractedText.trim().slice(0, 450) || `Documento ${file.name} acquisito.`;
@@ -211,16 +226,11 @@ export async function processUploadedFile(
   };
 }
 
-/**
- * Elabora un gruppo di immagini (es. 4 foto di un unico referto clinico multipagina)
- * unendo il testo estratto da tutte le pagine ed estraendo un'unica diagnosi e un unico follow-up.
- */
 export async function processMultiPageReport(
   files: File[],
   customTitle?: string,
   onProgress?: (msg: string) => void
 ): Promise<PatientZeroDocument> {
-  // Ordina le foto per nome file alfabetico/numerico naturale
   const sortedFiles = [...files].sort((a, b) =>
     a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
   );
