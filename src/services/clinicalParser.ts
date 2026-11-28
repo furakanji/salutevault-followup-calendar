@@ -29,56 +29,56 @@ export async function readFileDataUrl(file: File): Promise<string> {
 }
 
 /**
- * Worker OCR persistente per evitare continue re-inizializzazioni
+ * Worker Tesseract singolo riutilizzato per prestazioni e stabilità nel browser
  */
-let sharedTesseractWorker: any = null;
+let workerPromise: Promise<any> | null = null;
 
-async function getTesseractWorker(onProgress?: (progress: number) => void) {
-  if (!sharedTesseractWorker) {
-    sharedTesseractWorker = await createWorker('ita+eng', 1, {
-      workerPath: 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/worker.min.js',
-      corePath: 'https://cdn.jsdelivr.net/npm/tesseract.js-core@5/tesseract-core-simd.wasm.js',
-      langPath: 'https://tessdata.projectnaptha.com/4.0.0',
-      logger: (m) => {
-        if (m.status === 'recognizing text' && onProgress && typeof m.progress === 'number') {
-          onProgress(Math.round(m.progress * 100));
+async function getTesseractWorker(onProgress?: (p: number) => void) {
+  if (!workerPromise) {
+    workerPromise = (async () => {
+      // Inizializza il worker standard di Tesseract.js (versione 7)
+      const worker = await createWorker(['ita', 'eng'], 1, {
+        logger: (m) => {
+          if (m.status === 'recognizing text' && onProgress && typeof m.progress === 'number') {
+            onProgress(Math.round(m.progress * 100));
+          }
         }
-      }
-    });
+      });
+      return worker;
+    })();
   }
-  return sharedTesseractWorker;
+  return workerPromise;
 }
 
 /**
- * Esegue OCR affidabile sia con worker CDN sia con createWorker nativo
+ * Esegue OCR nel browser con Tesseract.js
  */
 export async function performClientSideOCR(
   file: File,
   onProgress?: (progress: number) => void
 ): Promise<string> {
   try {
-    const worker = await createWorker('ita', 1, {
-      logger: (m) => {
-        if (m.status === 'recognizing text' && onProgress && typeof m.progress === 'number') {
-          onProgress(Math.round(m.progress * 100));
-        }
-      }
-    });
-    const ret = await worker.recognize(file);
-    await worker.terminate();
-    const resultText = ret.data.text || '';
-    if (resultText.trim().length > 0) return resultText;
-  } catch (err) {
-    console.warn('Tentativo 1 OCR fallito, avvio fallback su CDN worker:', err);
-  }
-
-  try {
     const worker = await getTesseractWorker(onProgress);
     const ret = await worker.recognize(file);
-    return ret.data.text || '';
-  } catch (err2) {
-    console.error('Fallback OCR su CDN worker fallito:', err2);
-    return '';
+    return ret?.data?.text || '';
+  } catch (err) {
+    console.warn('Tentativo con worker condiviso fallito, tentativo isolato:', err);
+    try {
+      workerPromise = null;
+      const worker = await createWorker('ita', 1, {
+        logger: (m) => {
+          if (m.status === 'recognizing text' && onProgress && typeof m.progress === 'number') {
+            onProgress(Math.round(m.progress * 100));
+          }
+        }
+      });
+      const ret = await worker.recognize(file);
+      await worker.terminate();
+      return ret?.data?.text || '';
+    } catch (err2) {
+      console.error('OCR Fallito completamente:', err2);
+      return '';
+    }
   }
 }
 
