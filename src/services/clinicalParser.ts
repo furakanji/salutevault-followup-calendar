@@ -3,7 +3,7 @@ import { extractStructuredPatientData } from './patientCompiler';
 import Tesseract from 'tesseract.js';
 import * as pdfjsLib from 'pdfjs-dist';
 
-// Configura il worker per pdfjs-dist con fallback CDN sicuro
+// Configura il worker per pdfjs-dist
 try {
   pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.mjs`;
 } catch (e) {
@@ -36,27 +36,22 @@ export async function performClientSideOCR(
   onProgress?: (progress: number) => void
 ): Promise<string> {
   try {
-    const worker = await Tesseract.createWorker('ita+eng', 1, {
-      logger: (m) => {
-        if (m.status === 'recognizing text' && onProgress && typeof m.progress === 'number') {
-          onProgress(Math.round(m.progress * 100));
-        }
-      }
-    });
-
-    const ret = await worker.recognize(file);
-    await worker.terminate();
-    return ret.data.text || '';
-  } catch (err) {
-    console.warn('Errore OCR avanzato, tentativo di fallback standard:', err);
-    try {
-      const { data: { text } } = await Tesseract.recognize(file, 'ita', {
+    const { data: { text } } = await Tesseract.recognize(
+      file,
+      'ita+eng',
+      {
         logger: (m) => {
           if (m.status === 'recognizing text' && onProgress && typeof m.progress === 'number') {
             onProgress(Math.round(m.progress * 100));
           }
         }
-      });
+      }
+    );
+    return text || '';
+  } catch (err) {
+    console.warn('Errore recognize multi-lingua, fallback su ita:', err);
+    try {
+      const { data: { text } } = await Tesseract.recognize(file, 'ita');
       return text || '';
     } catch (e) {
       console.error('Fallback OCR fallito:', e);
@@ -190,12 +185,12 @@ export async function processUploadedFile(
     rawExtractedText = await readTextFile(file);
   } else if (isImage) {
     previewUrl = await readFileDataUrl(file);
-    if (onProgress) onProgress(`Avvio scansione OCR su foto: ${file.name}...`);
+    if (onProgress) onProgress(`Scansione OCR su foto: ${file.name}...`);
     rawExtractedText = await performClientSideOCR(file, (p) => {
       if (onProgress) onProgress(`Scansione OCR su ${file.name}: ${p}% completato`);
     });
     if (!rawExtractedText.trim()) {
-      rawExtractedText = `Scansione foto completata per ${file.name}.`;
+      rawExtractedText = `Scansione completata per ${file.name}.`;
     }
   } else if (isPdf) {
     previewUrl = await readFileDataUrl(file);
