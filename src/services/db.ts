@@ -68,7 +68,11 @@ export const DEFAULT_PATIENT_ZERO: PatientZeroProfile = {
   nomeAnonimizzato: 'Paziente Zero',
   dataNascitaPresunta: '',
   patologieNote: [],
+  patologieInAtto: [],
+  terapieInCorso: [],
   allergie: [],
+  interventiChirurgici: [],
+  biometria: {},
   documentCount: 0,
   updatedAt: new Date().toISOString()
 };

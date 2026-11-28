@@ -1,4 +1,5 @@
 import { ClinicalExtraction, PatientZeroDocument } from '../types/clinical';
+import { extractStructuredPatientData } from './patientCompiler';
 import Tesseract from 'tesseract.js';
 import * as pdfjsLib from 'pdfjs-dist';
 
@@ -150,12 +151,15 @@ export function extractClinicalInfo(fileName: string, extractedText: string): Cl
     };
   }
 
+  const extractedPatientData = extractStructuredPatientData(fullText);
+
   return {
     documentType: docType,
     category,
     doctorOrFacility: facility,
     keyFindings: findings,
-    suggestedFollowUp
+    suggestedFollowUp,
+    extractedPatientData
   };
 }
 

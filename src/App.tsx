@@ -5,7 +5,7 @@ import {
   Layers,
   Clock
 } from 'lucide-react';
-import { PatientHeader } from './components/PatientHeader';
+import { PatientMedicalRecord } from './components/PatientMedicalRecord';
 import { BatchUploader } from './components/BatchUploader';
 import { DocumentList } from './components/DocumentList';
 import { ClinicalTimeline } from './components/ClinicalTimeline';
@@ -16,8 +16,10 @@ import {
   saveDocumentsBatch,
   deleteDocument,
   clearAllDocuments,
-  getPatientProfile
+  getPatientProfile,
+  updatePatientProfile
 } from './services/db';
+import { compilePatientMedicalRecord } from './services/patientCompiler';
 
 export function App() {
   const [profile, setProfile] = useState<PatientZeroProfile | null>(null);
@@ -35,24 +37,14 @@ export function App() {
     timeZone: 'Europe/Rome'
   });
 
-  // Caricamento iniziale da IndexedDB con reset pulito di vecchi residui mock
+  // Caricamento iniziale da IndexedDB e compilazione profilo
   useEffect(() => {
     async function loadData() {
-      let p = await getPatientProfile();
-      // Se il profilo nel browser conteneva ancora la stringa mock "(Uomo, 64 anni)" da versioni precedenti
-      if (p.nomeAnonimizzato.includes('64') || p.nomeAnonimizzato.includes('Uomo') || p.nomeAnonimizzato.includes('In attesa')) {
-        p = {
-          ...p,
-          nomeAnonimizzato: 'Paziente Zero',
-          dataNascitaPresunta: '',
-          patologieNote: [],
-          allergie: []
-        };
-        const db = await import('./services/db');
-        await db.updatePatientProfile(p);
-      }
+      const p = await getPatientProfile();
       const docs = await getAllDocuments();
-      setProfile(p);
+      const compiled = compilePatientMedicalRecord(docs, p);
+      await updatePatientProfile(compiled);
+      setProfile(compiled);
       setDocuments(docs);
     }
     loadData();
@@ -60,19 +52,31 @@ export function App() {
 
   const handleBatchProcessed = async (newDocs: PatientZeroDocument[]) => {
     await saveDocumentsBatch(newDocs);
-    const updated = await getAllDocuments();
-    setDocuments(updated);
+    const updatedDocs = await getAllDocuments();
+    const currentProfile = profile || (await getPatientProfile());
+    const compiled = compilePatientMedicalRecord(updatedDocs, currentProfile);
+    await updatePatientProfile(compiled);
+    setProfile(compiled);
+    setDocuments(updatedDocs);
   };
 
   const handleDeleteDocument = async (id: string) => {
     await deleteDocument(id);
-    const updated = await getAllDocuments();
-    setDocuments(updated);
+    const updatedDocs = await getAllDocuments();
+    const currentProfile = profile || (await getPatientProfile());
+    const compiled = compilePatientMedicalRecord(updatedDocs, currentProfile);
+    await updatePatientProfile(compiled);
+    setProfile(compiled);
+    setDocuments(updatedDocs);
   };
 
   const handleClearDatabase = async () => {
-    if (window.confirm('Sei sicuro di voler svuotare tutti i documenti del Paziente Zero?')) {
+    if (window.confirm('Sei sicuro di voler svuotare tutti i documenti e azzerare la cartella clinica?')) {
       await clearAllDocuments();
+      const base = await getPatientProfile();
+      const resetProfile = compilePatientMedicalRecord([], base);
+      await updatePatientProfile(resetProfile);
+      setProfile(resetProfile);
       setDocuments([]);
     }
   };
@@ -155,9 +159,9 @@ export function App() {
 
         {activeTab === 'cartella' ? (
           <div className="space-y-6">
-            {/* Profilo Paziente Zero */}
+            {/* Scheda Paziente & Tabella Medica Completa */}
             {profile && (
-              <PatientHeader
+              <PatientMedicalRecord
                 profile={profile}
                 documentCount={documents.length}
                 onClearDatabase={handleClearDatabase}
