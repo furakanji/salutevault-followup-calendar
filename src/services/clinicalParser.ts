@@ -1,6 +1,6 @@
 import { ClinicalExtraction, PatientZeroDocument } from '../types/clinical';
 import { extractStructuredPatientData } from './patientCompiler';
-import Tesseract from 'tesseract.js';
+import { createWorker } from 'tesseract.js';
 import * as pdfjsLib from 'pdfjs-dist';
 
 // Configura il worker per pdfjs-dist
@@ -29,34 +29,56 @@ export async function readFileDataUrl(file: File): Promise<string> {
 }
 
 /**
- * Esegue OCR nel browser con Tesseract.js scaricando il traineddata ita o eng
+ * Worker OCR persistente per evitare continue re-inizializzazioni
+ */
+let sharedTesseractWorker: any = null;
+
+async function getTesseractWorker(onProgress?: (progress: number) => void) {
+  if (!sharedTesseractWorker) {
+    sharedTesseractWorker = await createWorker('ita+eng', 1, {
+      workerPath: 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/worker.min.js',
+      corePath: 'https://cdn.jsdelivr.net/npm/tesseract.js-core@5/tesseract-core-simd.wasm.js',
+      langPath: 'https://tessdata.projectnaptha.com/4.0.0',
+      logger: (m) => {
+        if (m.status === 'recognizing text' && onProgress && typeof m.progress === 'number') {
+          onProgress(Math.round(m.progress * 100));
+        }
+      }
+    });
+  }
+  return sharedTesseractWorker;
+}
+
+/**
+ * Esegue OCR affidabile sia con worker CDN sia con createWorker nativo
  */
 export async function performClientSideOCR(
   file: File,
   onProgress?: (progress: number) => void
 ): Promise<string> {
   try {
-    const { data: { text } } = await Tesseract.recognize(
-      file,
-      'ita+eng',
-      {
-        logger: (m) => {
-          if (m.status === 'recognizing text' && onProgress && typeof m.progress === 'number') {
-            onProgress(Math.round(m.progress * 100));
-          }
+    const worker = await createWorker('ita', 1, {
+      logger: (m) => {
+        if (m.status === 'recognizing text' && onProgress && typeof m.progress === 'number') {
+          onProgress(Math.round(m.progress * 100));
         }
       }
-    );
-    return text || '';
+    });
+    const ret = await worker.recognize(file);
+    await worker.terminate();
+    const resultText = ret.data.text || '';
+    if (resultText.trim().length > 0) return resultText;
   } catch (err) {
-    console.warn('Errore recognize multi-lingua, fallback su ita:', err);
-    try {
-      const { data: { text } } = await Tesseract.recognize(file, 'ita');
-      return text || '';
-    } catch (e) {
-      console.error('Fallback OCR fallito:', e);
-      return '';
-    }
+    console.warn('Tentativo 1 OCR fallito, avvio fallback su CDN worker:', err);
+  }
+
+  try {
+    const worker = await getTesseractWorker(onProgress);
+    const ret = await worker.recognize(file);
+    return ret.data.text || '';
+  } catch (err2) {
+    console.error('Fallback OCR su CDN worker fallito:', err2);
+    return '';
   }
 }
 
@@ -189,16 +211,10 @@ export async function processUploadedFile(
     rawExtractedText = await performClientSideOCR(file, (p) => {
       if (onProgress) onProgress(`Scansione OCR su ${file.name}: ${p}% completato`);
     });
-    if (!rawExtractedText.trim()) {
-      rawExtractedText = `Scansione completata per ${file.name}.`;
-    }
   } else if (isPdf) {
     previewUrl = await readFileDataUrl(file);
     if (onProgress) onProgress(`Analisi testo PDF: ${file.name}...`);
     rawExtractedText = await extractTextFromPDF(file);
-    if (!rawExtractedText.trim()) {
-      rawExtractedText = `Referto PDF: ${file.name}`;
-    }
   } else {
     rawExtractedText = `File acquisito: ${file.name}`;
   }
@@ -245,7 +261,9 @@ export async function processMultiPageReport(
     const ocrText = await performClientSideOCR(f, (p) => {
       if (onProgress) onProgress(`OCR Pagina ${i + 1}/${sortedFiles.length}: ${p}%`);
     });
-    pageTexts.push(`--- Pagina ${i + 1} (${f.name}) ---\n${ocrText.trim()}`);
+    if (ocrText.trim()) {
+      pageTexts.push(`--- Pagina ${i + 1} (${f.name}) ---\n${ocrText.trim()}`);
+    }
   }
 
   const combinedRawText = pageTexts.join('\n\n');
