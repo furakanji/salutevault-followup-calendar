@@ -83,7 +83,7 @@ function fileToBase64(file: File): Promise<string> {
 }
 
 /**
- * Esegue OCR e Scraping Entità con Gemini Flash Vision
+ * Esegue OCR e Scraping Entità con Gemini Vision con fallback automatico e retry
  */
 export async function extractWithGeminiVision(file: File) {
   const apiKey = getGeminiApiKey();
@@ -92,13 +92,6 @@ export async function extractWithGeminiVision(file: File) {
   }
 
   const genAI = new GoogleGenerativeAI(apiKey);
-  let model;
-  try {
-    model = genAI.getGenerativeModel({ model: 'gemini-3.5-flash' });
-  } catch (e) {
-    model = genAI.getGenerativeModel({ model: 'gemini-flash-latest' });
-  }
-
   const base64 = await fileToBase64(file);
   const part = {
     inlineData: {
@@ -107,15 +100,39 @@ export async function extractWithGeminiVision(file: File) {
     }
   };
 
-  const response = await model.generateContent([CLINICAL_PROMPT, part]);
-  let text = response.response.text().trim();
-  if (text.startsWith('```json')) {
-    text = text.replace(/^```json/, '').replace(/```$/, '').trim();
-  } else if (text.startsWith('```')) {
-    text = text.replace(/^```/, '').replace(/```$/, '').trim();
+  // Elenco dei modelli in ordine di priorità per superare picchi di carico (503)
+  const candidateModels = [
+    'gemini-3.1-flash-lite',
+    'gemini-3.5-flash-lite',
+    'gemini-3.5-flash'
+  ];
+
+  let lastError = null;
+
+  for (const modelName of candidateModels) {
+    try {
+      console.log(`[Vision OCR] Tentativo con modello: ${modelName}...`);
+      const model = genAI.getGenerativeModel({ model: modelName });
+      const response = await model.generateContent([CLINICAL_PROMPT, part]);
+      
+      let text = response.response.text().trim();
+      if (text.startsWith('```json')) {
+        text = text.replace(/^```json/, '').replace(/```$/, '').trim();
+      } else if (text.startsWith('```')) {
+        text = text.replace(/^```/, '').replace(/```$/, '').trim();
+      }
+
+      const parsed = JSON.parse(text);
+      console.log(`[Vision OCR] Successo con modello: ${modelName}`);
+      return parsed;
+    } catch (err: any) {
+      console.warn(`[Vision OCR] Modello ${modelName} ha risposto con errore:`, err.message);
+      lastError = err;
+      // Prosegui al prossimo modello del pool di fallback
+    }
   }
 
-  return JSON.parse(text);
+  throw new Error(`Tutti i modelli Vision sono momentaneamente occupati o non disponibili: ${lastError?.message || 'Riprova tra qualche istante'}`);
 }
 
 /**
