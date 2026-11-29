@@ -3,7 +3,7 @@ import {
   FileText, CheckCircle2, AlertTriangle, User, Activity, 
   Pill, AlertCircle, RefreshCw, Sparkles, Building2, Stethoscope,
   Trash2, ShieldAlert, Camera, Edit3, Save, X, ExternalLink, Calendar,
-  ChevronRight, ArrowLeft, Plus, Check
+  ChevronRight, ArrowLeft, Plus, Check, Clock, Microscope, ClipboardList
 } from 'lucide-react';
 import { 
   extractWithGeminiVision, 
@@ -66,6 +66,30 @@ export default function App() {
   useEffect(() => {
     loadDataFromCloud();
   }, []);
+
+  // Helper per convertire date "DD/MM/YYYY" o "YYYY-MM-DD" in timestamp per ordinamento
+  const parseItalianDate = (dateStr?: string) => {
+    if (!dateStr) return 0;
+    const parts = dateStr.trim().split(/[/.-]/);
+    if (parts.length === 3) {
+      if (parts[0].length === 4) {
+        // YYYY-MM-DD
+        return new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, parseInt(parts[2])).getTime();
+      } else {
+        // DD/MM/YYYY
+        return new Date(parseInt(parts[2]), parseInt(parts[1]) - 1, parseInt(parts[0])).getTime();
+      }
+    }
+    const t = Date.parse(dateStr);
+    return isNaN(t) ? 0 : t;
+  };
+
+  // Documenti ordinati cronologicamente (dal più recente al più vecchio o viceversa)
+  const chronologicalDocs = [...documents].sort((a, b) => {
+    const timeA = parseItalianDate(a.detected_date) || new Date(a.created_at).getTime();
+    const timeB = parseItalianDate(b.detected_date) || new Date(b.created_at).getTime();
+    return timeB - timeA; // dal più recente al più datato
+  });
 
   // Gestione aggiunta foto al buffer
   const handleAddPhotos = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -547,18 +571,114 @@ export default function App() {
             {profile ? (
               <div className="p-6 space-y-6">
                 
-                {/* 1. Ultima Sintesi Clinica & Dati Chiave Aggregati */}
-                {profile.raw_summary && (
-                  <div className="p-4 bg-blue-50/70 border border-blue-200 rounded-xl">
-                    <h5 className="text-xs font-bold text-blue-900 mb-1.5 flex items-center space-x-1.5">
-                      <Sparkles className="w-4 h-4 text-blue-600" />
-                      <span>Sintesi Clinica & Dati Chiave dai Referti</span>
+                {/* 1. SINTESI CLINICA & DATI CHIAVE ORDINATI CRONOLOGICAMENTE */}
+                <div className="p-4 bg-gradient-to-br from-blue-50/80 to-indigo-50/50 border border-blue-200 rounded-2xl">
+                  <div className="flex items-center justify-between mb-3">
+                    <h5 className="text-xs font-bold text-blue-900 flex items-center space-x-1.5 uppercase tracking-wider">
+                      <Clock className="w-4 h-4 text-blue-600" />
+                      <span>Sintesi Clinica & Dati Chiave dai Referti (Ordine Cronologico)</span>
                     </h5>
-                    <p className="text-xs text-slate-700 leading-relaxed whitespace-pre-line">{profile.raw_summary}</p>
+                    <span className="text-[10px] text-blue-600 font-medium px-2 py-0.5 bg-blue-100 rounded-full">
+                      {chronologicalDocs.length} referti esaminati
+                    </span>
                   </div>
-                )}
 
-                {/* 2. Parametri Vitali */}
+                  {chronologicalDocs.length === 0 ? (
+                    <p className="text-xs text-slate-500 italic">Nessun esame o referto indicizzato.</p>
+                  ) : (
+                    <div className="space-y-3 relative before:absolute before:inset-0 before:left-2.5 before:w-0.5 before:bg-blue-200">
+                      {chronologicalDocs.map((doc, idx) => {
+                        const dData = doc.extracted_data;
+                        const sintesi = dData?.sintesi_dati_chiave || doc.ocr_raw_text || dData?.sintesi_testuale;
+                        const esiti = dData?.dati_clinici?.esiti_principali || [];
+                        const medico = dData?.documento?.medico_refertante;
+
+                        return (
+                          <div key={doc.id || idx} className="relative pl-6 group">
+                            {/* Marker cronologico */}
+                            <div className="absolute left-1 top-1 w-3.5 h-3.5 rounded-full bg-white border-2 border-blue-600 shadow-2xs group-hover:bg-blue-600 transition" />
+
+                            <div className="bg-white p-3 rounded-xl border border-slate-200 shadow-2xs">
+                              <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
+                                <span className="font-bold text-xs text-slate-800">
+                                  {doc.document_type || 'Referto Clinico'}
+                                </span>
+                                <span className="text-[11px] font-semibold text-blue-700 bg-blue-50 px-2 py-0.5 rounded-md">
+                                  {doc.detected_date || 'Data n/d'}
+                                </span>
+                              </div>
+
+                              <div className="text-[11px] text-slate-500 flex flex-wrap gap-x-3 gap-y-0.5 mb-1.5">
+                                {medico && <span>Dott. <strong>{medico}</strong></span>}
+                                {doc.facility && <span className="truncate">{doc.facility}</span>}
+                              </div>
+
+                              {/* Sintesi fedele senza alterazioni */}
+                              {sintesi && (
+                                <p className="text-xs text-slate-700 leading-relaxed bg-slate-50 p-2 rounded-lg border border-slate-100 mb-2">
+                                  {sintesi}
+                                </p>
+                              )}
+
+                              {/* Esiti principali rilevati dal referto */}
+                              {esiti.length > 0 && (
+                                <div className="space-y-1">
+                                  <p className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">
+                                    Dati & Rilievi Rilevati:
+                                  </p>
+                                  <ul className="space-y-0.5">
+                                    {esiti.map((e: string, i: number) => (
+                                      <li key={i} className="text-[11px] text-slate-600 flex items-start space-x-1.5">
+                                        <span className="w-1 h-1 rounded-full bg-blue-500 mt-1.5 flex-shrink-0" />
+                                        <span>{e}</span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* 2. DATI DEGLI ESAMI & RISULTATI DI LABORATORIO E STRUMENTALI */}
+                <div>
+                  <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3 flex items-center space-x-1.5">
+                    <Microscope className="w-4 h-4 text-indigo-600" />
+                    <span>Dati Esami di Laboratorio & Strumentali Registrati</span>
+                  </h4>
+
+                  <div className="space-y-3">
+                    {chronologicalDocs
+                      .filter(d => (d.extracted_data?.dati_clinici?.esiti_principali?.length > 0) || (d.extracted_data?.dati_clinici?.esami_rilevanti?.length > 0))
+                      .map((doc, idx) => (
+                        <div key={idx} className="border border-slate-200 rounded-xl overflow-hidden bg-white">
+                          <div className="bg-slate-50 px-3.5 py-2 border-b border-slate-200 flex items-center justify-between">
+                            <span className="text-xs font-bold text-slate-800 flex items-center space-x-1.5">
+                              <ClipboardList className="w-3.5 h-3.5 text-blue-600" />
+                              <span>{doc.document_type}</span>
+                            </span>
+                            <span className="text-[11px] text-slate-500 font-medium">
+                              {doc.detected_date || 'Data n/d'}
+                            </span>
+                          </div>
+
+                          <div className="p-3 divide-y divide-slate-100">
+                            {doc.extracted_data?.dati_clinici?.esiti_principali?.map((item: string, i: number) => (
+                              <div key={i} className="py-1.5 text-xs text-slate-700 flex items-start justify-between">
+                                <span className="font-medium">{item}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+
+                {/* 3. Parametri Vitali Aggregati */}
                 <div>
                   <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3 flex items-center space-x-1.5">
                     <Activity className="w-4 h-4 text-blue-600" />
