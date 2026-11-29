@@ -3,7 +3,7 @@ import {
   FileText, CheckCircle2, AlertTriangle, User, Activity, 
   Pill, AlertCircle, RefreshCw, Sparkles, Building2, Stethoscope,
   Trash2, ShieldAlert, Camera, Edit3, Save, X, ExternalLink, Calendar,
-  ChevronRight, ArrowLeft
+  ChevronRight, ArrowLeft, Plus, Check
 } from 'lucide-react';
 import { 
   extractWithGeminiVision, 
@@ -21,14 +21,19 @@ export default function App() {
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
-  
+
+  // Buffer Pagine Referto in Acquisizione
+  const [stagedPages, setStagedPages] = useState<{ file: File, previewUrl: string }[]>([]);
+
   // Modale Dettaglio / Edit Referto
   const [selectedDoc, setSelectedDoc] = useState<any>(null);
   const [isEditing, setIsEditing] = useState(false);
   const [editFormData, setEditFormData] = useState<any>(null);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  // Riferimenti per input fotocamera e galleria
+  const cameraInputRef = useRef<HTMLInputElement>(null);
+  const galleryInputRef = useRef<HTMLInputElement>(null);
 
   // Carica i dati salvati su Supabase
   const loadDataFromCloud = async () => {
@@ -62,31 +67,63 @@ export default function App() {
     loadDataFromCloud();
   }, []);
 
-  // Gestione scatto/selezione foto (singola o multipla)
-  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Gestione aggiunta foto al buffer
+  const handleAddPhotos = (e: React.ChangeEvent<HTMLInputElement>) => {
     const fileList = e.target.files;
     if (!fileList || fileList.length === 0) return;
 
-    const files = Array.from(fileList);
+    const newPages = Array.from(fileList).map(file => ({
+      file,
+      previewUrl: URL.createObjectURL(file)
+    }));
+
+    setStagedPages(prev => [...prev, ...newPages]);
+    setErrorMessage(null);
+
+    // Resetta gli input per consentire nuovi scatti dello stesso nome
+    if (cameraInputRef.current) cameraInputRef.current.value = '';
+    if (galleryInputRef.current) galleryInputRef.current.value = '';
+  };
+
+  // Rimuovi una pagina dal buffer
+  const handleRemoveStagedPage = (index: number) => {
+    setStagedPages(prev => {
+      const updated = [...prev];
+      URL.revokeObjectURL(updated[index].previewUrl);
+      updated.splice(index, 1);
+      return updated;
+    });
+  };
+
+  // Annulla intera acquisizione
+  const handleCancelStaged = () => {
+    stagedPages.forEach(p => URL.revokeObjectURL(p.previewUrl));
+    setStagedPages([]);
+  };
+
+  // Avvia elaborazione OCR su tutte le pagine acquisite
+  const handleStartProcessing = async () => {
+    if (stagedPages.length === 0) return;
+
+    const files = stagedPages.map(p => p.file);
     setIsProcessing(true);
     setErrorMessage(null);
     setSuccessMessage(null);
-    setStatusMessage(`1/3 Analisi di ${files.length} pagina/e con Gemini Vision OCR...`);
 
     try {
-      setStatusMessage(`1/3 Ottimizzazione e caricamento permanente di ${files.length} foto su Supabase...`);
+      setStatusMessage(`1/3 Ottimizzazione e caricamento permanente di ${files.length} pagina/e su Supabase...`);
       
       // 1. Comprimi le foto ed effettua l'upload su Supabase Storage
       const { publicUrls, base64List } = await uploadImagesToCloudStorage(files);
       const persistentUrls = publicUrls.length > 0 ? publicUrls : files.map(f => URL.createObjectURL(f));
 
-      setStatusMessage(`2/3 Analisi clinica con Gemini Vision OCR...`);
+      setStatusMessage(`2/3 Lettura del referto ed estrazione sintesi con Gemini Vision OCR...`);
       
       // 2. Esegui Vision OCR con le immagini già compresse
       const extracted = await extractWithGeminiVision(files, base64List);
       console.log('Dati estratti con successo:', extracted);
 
-      setStatusMessage('3/3 Sincronizzazione scheda paziente su Supabase Cloud...');
+      setStatusMessage('3/3 Aggiornamento Cartella Clinica Paziente su Supabase...');
       
       const fileNames = files.map(f => f.name).join(', ');
       const res = await syncPatientWithSupabase(extracted, persistentUrls[0], fileNames, persistentUrls);
@@ -94,14 +131,18 @@ export default function App() {
       if (res.profile) setProfile(res.profile);
       await loadDataFromCloud();
 
-      setSuccessMessage(`${files.length} foto ottimizzate e salvate online! Scheda paziente aggiornata.`);
+      // Pulisci buffer
+      stagedPages.forEach(p => URL.revokeObjectURL(p.previewUrl));
+      setStagedPages([]);
+
+      const tipo = extracted?.documento?.tipo_documento || 'Referto';
+      setSuccessMessage(`${tipo} elaborato! Dati chiave e scheda paziente aggiornati.`);
     } catch (err: any) {
       console.error('Errore elaborazione:', err);
       setErrorMessage(err.message || 'Errore durante la scansione o il salvataggio.');
     } finally {
       setIsProcessing(false);
       setStatusMessage('');
-      if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
 
@@ -129,6 +170,7 @@ export default function App() {
       facility: doc.facility || '',
       medico_refertante: doc.extracted_data?.documento?.medico_refertante || '',
       diagnosi_patologie: (doc.extracted_data?.dati_clinici?.diagnosi_patologie || []).join('\n'),
+      sintesi_dati_chiave: doc.extracted_data?.sintesi_dati_chiave || '',
       sintesi_testuale: doc.ocr_raw_text || doc.extracted_data?.sintesi_testuale || '',
       pressione_arteriosa: doc.extracted_data?.dati_clinici?.parametri_vitali?.pressione_arteriosa || '',
       frequenza_cardiaca: doc.extracted_data?.dati_clinici?.parametri_vitali?.frequenza_cardiaca || '',
@@ -160,6 +202,7 @@ export default function App() {
             saturazione_ossigeno: editFormData.saturazione
           }
         },
+        sintesi_dati_chiave: editFormData.sintesi_dati_chiave,
         sintesi_testuale: editFormData.sintesi_testuale
       };
 
@@ -233,53 +276,131 @@ export default function App() {
         {/* Colonna Sinistra: Upload & Lista Referti (5 colonne) */}
         <div className="lg:col-span-5 space-y-6">
           
-          {/* Upload Card */}
+          {/* Card Acquisizione Referto (Supporto Scatto Sequenziale Multi-Foto) */}
           <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
             <h2 className="text-base font-semibold text-slate-800 flex items-center space-x-2 mb-2">
               <Camera className="w-5 h-5 text-blue-600" />
               <span>Aggiungi Nuovo Referto</span>
             </h2>
-            <p className="text-xs text-slate-500 mb-5 leading-relaxed">
-              Scatta o seleziona una o più foto (anche referti multipagina). I dati verranno estratti automaticamente.
+            <p className="text-xs text-slate-500 mb-4 leading-relaxed">
+              Scatta le foto del referto. Dopo il primo scatto potrai aggiungerne altre o avviare l'analisi.
             </p>
 
-            {/* Dropzone Multi-Foto */}
-            <div 
-              onClick={() => !isProcessing && fileInputRef.current?.click()}
-              className={`border-2 border-dashed rounded-2xl p-6 text-center cursor-pointer transition ${
-                isProcessing 
-                  ? 'border-blue-400 bg-blue-50/60 cursor-wait' 
-                  : 'border-slate-300 hover:border-blue-500 hover:bg-blue-50/30'
-              }`}
-            >
-              <input 
-                ref={fileInputRef}
-                type="file" 
-                accept="image/*,application/pdf"
-                multiple
-                className="hidden" 
-                onChange={handleFileChange}
-                disabled={isProcessing}
-              />
+            {/* Input Fotocamera (diretta smartphone) */}
+            <input 
+              ref={cameraInputRef}
+              type="file" 
+              accept="image/*"
+              capture="environment"
+              className="hidden" 
+              onChange={handleAddPhotos}
+              disabled={isProcessing}
+            />
 
-              <div className="flex flex-col items-center">
-                {isProcessing ? (
-                  <>
-                    <RefreshCw className="w-10 h-10 text-blue-600 animate-spin mb-3" />
-                    <p className="font-semibold text-sm text-blue-700">Elaborazione in corso...</p>
-                    <p className="text-xs text-slate-500 mt-1">{statusMessage}</p>
-                  </>
-                ) : (
-                  <>
-                    <div className="w-14 h-14 rounded-2xl bg-blue-100 text-blue-600 flex items-center justify-center mb-3 shadow-inner">
-                      <Camera className="w-7 h-7" />
-                    </div>
-                    <p className="text-sm font-bold text-slate-800">Tocca qui per scattare o scegliere le foto</p>
-                    <p className="text-xs text-slate-400 mt-1">Puoi selezionare più pagine contemporaneamente</p>
-                  </>
-                )}
+            {/* Input Galleria / PDF */}
+            <input 
+              ref={galleryInputRef}
+              type="file" 
+              accept="image/*,application/pdf"
+              multiple
+              className="hidden" 
+              onChange={handleAddPhotos}
+              disabled={isProcessing}
+            />
+
+            {/* STATO: ELABORAZIONE IN CORSO */}
+            {isProcessing && (
+              <div className="p-8 border-2 border-blue-200 bg-blue-50/60 rounded-2xl text-center">
+                <RefreshCw className="w-10 h-10 text-blue-600 animate-spin mb-3 mx-auto" />
+                <p className="font-semibold text-sm text-blue-800">Elaborazione referto in corso...</p>
+                <p className="text-xs text-slate-600 mt-1">{statusMessage}</p>
               </div>
-            </div>
+            )}
+
+            {/* STATO: BUFFER PAGINE ACQUISITE (CHIEDE SE SCATTARE ALTRE FOTO) */}
+            {!isProcessing && stagedPages.length > 0 && (
+              <div className="bg-slate-50 p-4 rounded-2xl border border-blue-200 space-y-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-xs font-bold text-slate-800">
+                      Pagine acquisite ({stagedPages.length})
+                    </h3>
+                    <p className="text-[11px] text-slate-500">
+                      Occorrono altre foto per questo referto?
+                    </p>
+                  </div>
+                  <button 
+                    onClick={handleCancelStaged}
+                    className="text-[11px] text-slate-400 hover:text-rose-600 font-medium"
+                  >
+                    Annulla tutto
+                  </button>
+                </div>
+
+                {/* Galleria miniature pagine in attesa */}
+                <div className="grid grid-cols-3 gap-2">
+                  {stagedPages.map((page, idx) => (
+                    <div key={idx} className="relative group aspect-3/4 rounded-xl overflow-hidden border border-slate-300 bg-slate-200">
+                      <img src={page.previewUrl} alt={`Pagina ${idx + 1}`} className="w-full h-full object-cover" />
+                      <span className="absolute bottom-1 left-1 bg-black/60 text-white text-[10px] px-1.5 py-0.5 rounded">
+                        Pag. {idx + 1}
+                      </span>
+                      <button
+                        onClick={() => handleRemoveStagedPage(idx)}
+                        className="absolute top-1 right-1 w-5 h-5 bg-rose-600 text-white rounded-full flex items-center justify-center text-xs opacity-90 hover:opacity-100"
+                        title="Rimuovi questa pagina"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Pulsanti Azione: Aggiungi Altra Foto vs Elabora Tutto */}
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <button
+                    onClick={() => cameraInputRef.current?.click()}
+                    className="p-3 bg-white border border-slate-300 hover:border-blue-500 text-slate-700 rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition cursor-pointer shadow-2xs"
+                  >
+                    <Plus className="w-4 h-4 text-blue-600" />
+                    <span>Scatta Altra Foto</span>
+                  </button>
+
+                  <button
+                    onClick={handleStartProcessing}
+                    className="p-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold flex items-center justify-center space-x-1.5 transition cursor-pointer shadow-md"
+                  >
+                    <Check className="w-4 h-4" />
+                    <span>Elabora ({stagedPages.length}) {stagedPages.length === 1 ? 'Foto' : 'Foto'}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* STATO: NESSUNA FOTO ANCORA ACQUISITA (TASTI DI AVVIO) */}
+            {!isProcessing && stagedPages.length === 0 && (
+              <div className="space-y-3">
+                {/* Bottone Fotocamera Principale per Smartphone */}
+                <div 
+                  onClick={() => cameraInputRef.current?.click()}
+                  className="border-2 border-dashed border-slate-300 hover:border-blue-500 hover:bg-blue-50/40 rounded-2xl p-6 text-center cursor-pointer transition"
+                >
+                  <div className="w-14 h-14 rounded-2xl bg-blue-100 text-blue-600 flex items-center justify-center mb-3 mx-auto shadow-inner">
+                    <Camera className="w-7 h-7" />
+                  </div>
+                  <p className="text-sm font-bold text-slate-800">Scatta Foto al Referto</p>
+                  <p className="text-xs text-slate-400 mt-1">Si aprirà la fotocamera per il primo scatto</p>
+                </div>
+
+                {/* Alternativa: Galleria o PDF */}
+                <button
+                  onClick={() => galleryInputRef.current?.click()}
+                  className="w-full py-2.5 px-4 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl text-xs font-medium flex items-center justify-center space-x-1.5 transition cursor-pointer"
+                >
+                  <span>Oppure scegli file dalla galleria o PDF</span>
+                </button>
+              </div>
+            )}
 
             {/* Notifiche */}
             {errorMessage && (
@@ -326,7 +447,7 @@ export default function App() {
                     >
                       <div className="flex items-start space-x-3">
                         {/* Thumbnail o icona */}
-                        {previewImg && previewImg.startsWith('blob:') ? (
+                        {previewImg && (previewImg.startsWith('http') || previewImg.startsWith('blob:')) ? (
                           <div className="w-14 h-14 rounded-lg bg-slate-100 overflow-hidden flex-shrink-0 border border-slate-200">
                             <img src={previewImg} alt="Preview" className="w-full h-full object-cover" />
                           </div>
@@ -362,6 +483,13 @@ export default function App() {
                               <span className="truncate">{doc.facility}</span>
                             </p>
                           )}
+
+                          {/* Badge Sintesi Dati Chiave nel box */}
+                          {doc.extracted_data?.sintesi_dati_chiave && (
+                            <p className="text-[11px] text-blue-700 bg-blue-50/70 p-1.5 rounded-md mt-2 line-clamp-2">
+                              {doc.extracted_data.sintesi_dati_chiave}
+                            </p>
+                          )}
                         </div>
 
                         <div className="self-center">
@@ -376,7 +504,7 @@ export default function App() {
           </div>
         </div>
 
-        {/* Colonna Destra: Scheda Paziente Compilata (7 colonne) */}
+        {/* Colonna Destra: Cartella Clinica Paziente (7 colonne) */}
         <div className="lg:col-span-7">
           <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
             
@@ -419,7 +547,18 @@ export default function App() {
             {profile ? (
               <div className="p-6 space-y-6">
                 
-                {/* 1. Parametri Vitali */}
+                {/* 1. Ultima Sintesi Clinica & Dati Chiave Aggregati */}
+                {profile.raw_summary && (
+                  <div className="p-4 bg-blue-50/70 border border-blue-200 rounded-xl">
+                    <h5 className="text-xs font-bold text-blue-900 mb-1.5 flex items-center space-x-1.5">
+                      <Sparkles className="w-4 h-4 text-blue-600" />
+                      <span>Sintesi Clinica & Dati Chiave dai Referti</span>
+                    </h5>
+                    <p className="text-xs text-slate-700 leading-relaxed whitespace-pre-line">{profile.raw_summary}</p>
+                  </div>
+                )}
+
+                {/* 2. Parametri Vitali */}
                 <div>
                   <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3 flex items-center space-x-1.5">
                     <Activity className="w-4 h-4 text-blue-600" />
@@ -453,11 +592,11 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* 2. Diagnosi & Patologie Attive */}
+                {/* 3. Diagnosi & Patologie Attive */}
                 <div>
                   <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3 flex items-center space-x-1.5">
                     <ShieldAlert className="w-4 h-4 text-amber-500" />
-                    <span>Patologie & Diagnosi Attive</span>
+                    <span>Patologie & Diagnosi Attive ({profile.diagnosi_patologie?.length || 0})</span>
                   </h4>
                   {profile.diagnosi_patologie && profile.diagnosi_patologie.length > 0 ? (
                     <div className="flex flex-wrap gap-2">
@@ -475,11 +614,11 @@ export default function App() {
                   )}
                 </div>
 
-                {/* 3. Terapie Farmacologiche in Corso */}
+                {/* 4. Terapie Farmacologiche in Corso */}
                 <div>
                   <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3 flex items-center space-x-1.5">
                     <Pill className="w-4 h-4 text-emerald-600" />
-                    <span>Terapie Farmacologiche in Corso</span>
+                    <span>Terapie Farmacologiche in Corso ({profile.terapie_in_corso?.length || 0})</span>
                   </h4>
                   {profile.terapie_in_corso && profile.terapie_in_corso.length > 0 ? (
                     <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
@@ -511,7 +650,7 @@ export default function App() {
                   )}
                 </div>
 
-                {/* 4. Allergie Segnalate */}
+                {/* 5. Allergie Segnalate */}
                 <div>
                   <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3 flex items-center space-x-1.5">
                     <AlertCircle className="w-4 h-4 text-rose-500" />
@@ -533,17 +672,6 @@ export default function App() {
                     <p className="text-xs text-slate-400 italic">Nessuna allergia segnalata.</p>
                   )}
                 </div>
-
-                {/* 5. Sintesi Clinica Testuale */}
-                {profile.raw_summary && (
-                  <div className="p-4 bg-blue-50/50 border border-blue-100 rounded-xl">
-                    <h5 className="text-xs font-semibold text-blue-900 mb-1 flex items-center space-x-1">
-                      <Sparkles className="w-3.5 h-3.5 text-blue-600" />
-                      <span>Sintesi Clinica Aggregata</span>
-                    </h5>
-                    <p className="text-xs text-slate-700 leading-relaxed">{profile.raw_summary}</p>
-                  </div>
-                )}
               </div>
             ) : (
               <div className="p-12 text-center text-slate-400">
@@ -635,7 +763,7 @@ export default function App() {
                       >
                         <img src={imgUrl} alt={`Pagina ${idx + 1}`} className="w-full h-full object-cover" />
                         <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white text-xs font-semibold transition">
-                          <ExternalLink className="w-4 h-4 mr-1" /> Apri intera
+                          <ExternalLink className="w-4 h-4 mr-1" /> Ingrandisci
                         </div>
                         <span className="absolute bottom-1.5 left-1.5 bg-black/60 text-white text-[10px] px-1.5 py-0.5 rounded-md">
                           Pagina {idx + 1}
@@ -713,6 +841,18 @@ export default function App() {
 
                   <div>
                     <label className="text-[11px] font-bold text-slate-600 block mb-1">
+                      Sintesi Dati Chiave
+                    </label>
+                    <textarea 
+                      rows={2}
+                      value={editFormData.sintesi_dati_chiave}
+                      onChange={(e) => setEditFormData({ ...editFormData, sintesi_dati_chiave: e.target.value })}
+                      className="w-full text-xs p-2.5 bg-white border border-slate-300 rounded-lg"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="text-[11px] font-bold text-slate-600 block mb-1">
                       Patologie & Diagnosi (una per riga)
                     </label>
                     <textarea 
@@ -724,7 +864,7 @@ export default function App() {
                   </div>
 
                   <div>
-                    <label className="text-[11px] font-bold text-slate-600 block mb-1">Sintesi Clinica</label>
+                    <label className="text-[11px] font-bold text-slate-600 block mb-1">Sintesi Clinica Dettagliata</label>
                     <textarea 
                       rows={3}
                       value={editFormData.sintesi_testuale}
@@ -752,6 +892,20 @@ export default function App() {
                 </div>
               ) : (
                 <div className="space-y-4">
+                  
+                  {/* Sintesi Dati Chiave */}
+                  {selectedDoc.extracted_data?.sintesi_dati_chiave && (
+                    <div className="p-3.5 bg-blue-50 border border-blue-200 rounded-xl">
+                      <h5 className="text-[11px] font-bold text-blue-900 uppercase mb-1 flex items-center space-x-1">
+                        <Sparkles className="w-3.5 h-3.5 text-blue-600" />
+                        <span>Sintesi Dati Chiave del Referto</span>
+                      </h5>
+                      <p className="text-xs text-slate-800 font-medium leading-relaxed">
+                        {selectedDoc.extracted_data.sintesi_dati_chiave}
+                      </p>
+                    </div>
+                  )}
+
                   {/* Dettagli strutturati in visualizzazione */}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                     <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
@@ -772,6 +926,21 @@ export default function App() {
                     </div>
                   </div>
 
+                  {/* Esiti principali */}
+                  {selectedDoc.extracted_data?.dati_clinici?.esiti_principali?.length > 0 && (
+                    <div>
+                      <h5 className="text-[11px] font-bold text-slate-600 uppercase mb-2">Esiti Principali</h5>
+                      <ul className="space-y-1 text-xs text-slate-700">
+                        {selectedDoc.extracted_data.dati_clinici.esiti_principali.map((e: string, i: number) => (
+                          <li key={i} className="flex items-start space-x-2">
+                            <span className="w-1.5 h-1.5 rounded-full bg-blue-600 mt-1.5 flex-shrink-0"></span>
+                            <span>{e}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
                   {/* Diagnosi rilevate in questo referto */}
                   {selectedDoc.extracted_data?.dati_clinici?.diagnosi_patologie?.length > 0 && (
                     <div>
@@ -786,14 +955,11 @@ export default function App() {
                     </div>
                   )}
 
-                  {/* Sintesi */}
+                  {/* Sintesi Completa */}
                   {selectedDoc.ocr_raw_text && (
-                    <div className="p-3 bg-blue-50/60 border border-blue-100 rounded-xl">
-                      <h5 className="text-[11px] font-bold text-blue-900 uppercase mb-1 flex items-center space-x-1">
-                        <Sparkles className="w-3 h-3 text-blue-600" />
-                        <span>Sintesi Documento</span>
-                      </h5>
-                      <p className="text-xs text-slate-700 leading-relaxed">{selectedDoc.ocr_raw_text}</p>
+                    <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                      <h5 className="text-[11px] font-bold text-slate-600 uppercase mb-1">Testo & Note Cliniche</h5>
+                      <p className="text-xs text-slate-600 leading-relaxed whitespace-pre-line">{selectedDoc.ocr_raw_text}</p>
                     </div>
                   )}
                 </div>

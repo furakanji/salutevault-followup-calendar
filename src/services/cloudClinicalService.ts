@@ -59,15 +59,19 @@ Restituisci ESCLUSIVAMENTE un JSON valido con questa struttura:
       "peso": string | null,
       "altezza": string | null,
       "bmi": string | null
-    }
+    },
+    "esiti_principali": string[],
+    "raccomandazioni_followup": string[]
   },
+  "sintesi_dati_chiave": string,
   "sintesi_testuale": string
 }
 
 Regole:
 1. NON allucinare dati. Se un campo non è presente, usa null o array vuoto [].
 2. Leggi fedelmente dosaggi, nomi di farmaci, timbri e firme da tutte le immagini caricate.
-3. Restituisci SOLO il JSON puro, senza \`\`\`json.
+3. In "sintesi_dati_chiave" scrivi un riassunto dei dati chiave (tipo esame, esito principale riscontrato e raccomandazioni terapeutiche).
+4. Restituisci SOLO il JSON puro, senza \`\`\`json.
 `;
 
 /**
@@ -287,14 +291,28 @@ export async function syncPatientWithSupabase(extracted: any, fileUrl: string, f
     medico_curante: paziente?.medico_curante || existing?.medico_curante || null,
     struttura_riferimento: documento?.struttura_sanitaria || existing?.struttura_riferimento || null,
     
-    diagnosi_patologie: mergeLists(existing?.diagnosi_patologie, dati_clinici?.diagnosi_patologie),
-    terapie_in_corso: [...(existing?.terapie_in_corso || []), ...(dati_clinici?.terapie_in_corso || [])],
+    // Deduplicazione avanzata terapie per nome farmaco
+    terapie_in_corso: (() => {
+      const therapyMap = new Map();
+      (existing?.terapie_in_corso || []).forEach((t: any) => {
+        const key = (typeof t === 'string' ? t : t?.farmaco || '').toLowerCase().trim();
+        if (key) therapyMap.set(key, t);
+      });
+      (dati_clinici?.terapie_in_corso || []).forEach((t: any) => {
+        const key = (typeof t === 'string' ? t : t?.farmaco || '').toLowerCase().trim();
+        if (key) therapyMap.set(key, t);
+      });
+      return Array.from(therapyMap.values());
+    })(),
+
     allergie: mergeLists(existing?.allergie, dati_clinici?.allergie),
     
     pressione_arteriosa: dati_clinici?.parametri_vitali?.pressione_arteriosa || existing?.pressione_arteriosa || null,
     frequenza_cardiaca: dati_clinici?.parametri_vitali?.frequenza_cardiaca || existing?.frequenza_cardiaca || null,
     
-    raw_summary: sintesi_testuale || existing?.raw_summary || '',
+    raw_summary: extracted.sintesi_dati_chiave 
+      ? `${extracted.sintesi_dati_chiave}${existing?.raw_summary ? `\n\n[Precedente]: ${existing.raw_summary}` : ''}`
+      : (sintesi_testuale || existing?.raw_summary || ''),
     updated_at: new Date().toISOString()
   };
 
