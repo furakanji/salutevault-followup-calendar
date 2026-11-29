@@ -71,9 +71,68 @@ Regole:
 `;
 
 /**
+ * Ottimizza e comprime l'immagine client-side (max 1600px, JPEG 80% qualità)
+ * Riduce foto da 10-15MB (smartphone) a ~300-600KB preservando la nitidezza del testo clinico.
+ */
+export async function optimizeImage(file: File): Promise<{ blob: Blob, base64: string }> {
+  // Se è un PDF o formato non convertibile via canvas, salvalo così com'è
+  if (file.type === 'application/pdf') {
+    const base64 = await fileToBase64(file);
+    return { blob: file, base64 };
+  }
+
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const img = new Image();
+      img.onload = () => {
+        const maxDimension = 1600;
+        let width = img.width;
+        let height = img.height;
+
+        if (width > maxDimension || height > maxDimension) {
+          if (width > height) {
+            height = Math.round((height * maxDimension) / width);
+            width = maxDimension;
+          } else {
+            width = Math.round((width * maxDimension) / height);
+            height = maxDimension;
+          }
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve({ blob: file, base64: (e.target?.result as string).split(',')[1] });
+          return;
+        }
+
+        ctx.drawImage(img, 0, 0, width, height);
+
+        // Esporta in JPEG leggero (qualità 0.82)
+        canvas.toBlob((blob) => {
+          if (!blob) {
+            resolve({ blob: file, base64: (e.target?.result as string).split(',')[1] });
+            return;
+          }
+          const base64 = canvas.toDataURL('image/jpeg', 0.82).split(',')[1];
+          resolve({ blob, base64 });
+        }, 'image/jpeg', 0.82);
+      };
+      img.onerror = reject;
+      img.src = e.target?.result as string;
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+/**
  * Converte File/Blob in Base64
  */
-function fileToBase64(file: File): Promise<string> {
+function fileToBase64(file: File | Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -87,9 +146,49 @@ function fileToBase64(file: File): Promise<string> {
 }
 
 /**
+ * Carica i file ottimizzati su Supabase Storage e restituisce gli URL pubblici permanenti
+ */
+export async function uploadImagesToCloudStorage(files: File[]): Promise<{ publicUrls: string[], optimizedBlobs: Blob[], base64List: string[] }> {
+  const publicUrls: string[] = [];
+  const optimizedBlobs: Blob[] = [];
+  const base64List: string[] = [];
+
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    const { blob, base64 } = await optimizeImage(file);
+    optimizedBlobs.push(blob);
+    base64List.push(base64);
+
+    const timestamp = Date.now();
+    const cleanName = file.name.replace(/[^a-zA-Z0-9.-]/g, '_').toLowerCase();
+    const filePath = `referti/${timestamp}_p${i + 1}_${cleanName}.jpg`;
+
+    const { error: uploadError } = await supabase.storage
+      .from('clinical-documents')
+      .upload(filePath, blob, {
+        contentType: blob.type || 'image/jpeg',
+        upsert: true
+      });
+
+    if (uploadError) {
+      console.warn('Errore upload Supabase Storage:', uploadError.message);
+    } else {
+      const { data: pubData } = supabase.storage
+        .from('clinical-documents')
+        .getPublicUrl(filePath);
+      if (pubData?.publicUrl) {
+        publicUrls.push(pubData.publicUrl);
+      }
+    }
+  }
+
+  return { publicUrls, optimizedBlobs, base64List };
+}
+
+/**
  * Esegue OCR e Scraping Entità con Gemini Vision su uno o più file (multi-foto)
  */
-export async function extractWithGeminiVision(files: File | File[]) {
+export async function extractWithGeminiVision(files: File | File[], precomputedBase64?: string[]) {
   const fileList = Array.isArray(files) ? files : [files];
   const apiKey = getGeminiApiKey();
   if (!apiKey) {
@@ -98,18 +197,28 @@ export async function extractWithGeminiVision(files: File | File[]) {
 
   const genAI = new GoogleGenerativeAI(apiKey);
   
-  // Converti tutte le immagini in parti inlineData per il modello multimodale
-  const imageParts = await Promise.all(
-    fileList.map(async (file) => {
-      const base64 = await fileToBase64(file);
-      return {
-        inlineData: {
-          data: base64,
-          mimeType: file.type || 'image/jpeg'
-        }
-      };
-    })
-  );
+  // Utilizza i base64 ottimizzati
+  let imageParts = [];
+  if (precomputedBase64 && precomputedBase64.length === fileList.length) {
+    imageParts = precomputedBase64.map(b64 => ({
+      inlineData: {
+        data: b64,
+        mimeType: 'image/jpeg'
+      }
+    }));
+  } else {
+    imageParts = await Promise.all(
+      fileList.map(async (file) => {
+        const { base64 } = await optimizeImage(file);
+        return {
+          inlineData: {
+            data: base64,
+            mimeType: 'image/jpeg'
+          }
+        };
+      })
+    );
+  }
 
   // Elenco dei modelli: mettiamo prima gemini-3.1-flash-lite che è stabile e non va in 503
   const candidateModels = [

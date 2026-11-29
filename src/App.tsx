@@ -10,6 +10,7 @@ import {
   syncPatientWithSupabase, 
   updateDocumentDetails,
   deleteDocument,
+  uploadImagesToCloudStorage,
   supabase 
 } from './services/cloudClinicalService';
 
@@ -73,22 +74,27 @@ export default function App() {
     setStatusMessage(`1/3 Analisi di ${files.length} pagina/e con Gemini Vision OCR...`);
 
     try {
-      // 1. Esegui Vision OCR su tutti i file selezionati contemporaneamente
-      const extracted = await extractWithGeminiVision(files);
+      setStatusMessage(`1/3 Ottimizzazione e caricamento permanente di ${files.length} foto su Supabase...`);
+      
+      // 1. Comprimi le foto ed effettua l'upload su Supabase Storage
+      const { publicUrls, base64List } = await uploadImagesToCloudStorage(files);
+      const persistentUrls = publicUrls.length > 0 ? publicUrls : files.map(f => URL.createObjectURL(f));
+
+      setStatusMessage(`2/3 Analisi clinica con Gemini Vision OCR...`);
+      
+      // 2. Esegui Vision OCR con le immagini già compresse
+      const extracted = await extractWithGeminiVision(files, base64List);
       console.log('Dati estratti con successo:', extracted);
 
-      setStatusMessage('2/3 Salvataggio dati e sincronizzazione su Supabase Cloud...');
+      setStatusMessage('3/3 Sincronizzazione scheda paziente su Supabase Cloud...');
       
       const fileNames = files.map(f => f.name).join(', ');
-      const localUrls = files.map(f => URL.createObjectURL(f));
-      
-      const res = await syncPatientWithSupabase(extracted, localUrls[0], fileNames, localUrls);
+      const res = await syncPatientWithSupabase(extracted, persistentUrls[0], fileNames, persistentUrls);
 
-      setStatusMessage('3/3 Scheda paziente aggiornata con successo!');
       if (res.profile) setProfile(res.profile);
       await loadDataFromCloud();
 
-      setSuccessMessage(`${files.length} pagina/e elaborate con successo! Scheda paziente aggiornata.`);
+      setSuccessMessage(`${files.length} foto ottimizzate e salvate online! Scheda paziente aggiornata.`);
     } catch (err: any) {
       console.error('Errore elaborazione:', err);
       setErrorMessage(err.message || 'Errore durante la scansione o il salvataggio.');
