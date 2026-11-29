@@ -1,15 +1,16 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { 
   FileText, CheckCircle2, AlertTriangle, User, Activity, 
-  Pill, AlertCircle, RefreshCw, Eye, Sparkles, Building2, Stethoscope,
-  Trash2, ShieldAlert, Camera
+  Pill, AlertCircle, RefreshCw, Sparkles, Building2, Stethoscope,
+  Trash2, ShieldAlert, Camera, Edit3, Save, X, ExternalLink, Calendar,
+  ChevronRight, ArrowLeft
 } from 'lucide-react';
 import { 
   extractWithGeminiVision, 
   syncPatientWithSupabase, 
-  supabase,
-  getGeminiApiKey,
-  setGeminiApiKey
+  updateDocumentDetails,
+  deleteDocument,
+  supabase 
 } from './services/cloudClinicalService';
 
 export default function App() {
@@ -19,9 +20,12 @@ export default function App() {
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  
+  // Modale Dettaglio / Edit Referto
   const [selectedDoc, setSelectedDoc] = useState<any>(null);
-  const [geminiKeyInput, setGeminiKeyInput] = useState<string>(getGeminiApiKey());
-  const [showKeyModal, setShowKeyModal] = useState<boolean>(false);
+  const [isEditing, setIsEditing] = useState(false);
+  const [editFormData, setEditFormData] = useState<any>(null);
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -76,8 +80,9 @@ export default function App() {
       setStatusMessage('2/3 Salvataggio dati e sincronizzazione su Supabase Cloud...');
       
       const fileNames = files.map(f => f.name).join(', ');
-      const localUrl = URL.createObjectURL(files[0]);
-      const res = await syncPatientWithSupabase(extracted, localUrl, fileNames);
+      const localUrls = files.map(f => URL.createObjectURL(f));
+      
+      const res = await syncPatientWithSupabase(extracted, localUrls[0], fileNames, localUrls);
 
       setStatusMessage('3/3 Scheda paziente aggiornata con successo!');
       if (res.profile) setProfile(res.profile);
@@ -108,6 +113,82 @@ export default function App() {
     }
   };
 
+  // Apertura modale dettaglio referto
+  const handleOpenDoc = (doc: any) => {
+    setSelectedDoc(doc);
+    setIsEditing(false);
+    setEditFormData({
+      document_type: doc.document_type || '',
+      detected_date: doc.detected_date || '',
+      facility: doc.facility || '',
+      medico_refertante: doc.extracted_data?.documento?.medico_refertante || '',
+      diagnosi_patologie: (doc.extracted_data?.dati_clinici?.diagnosi_patologie || []).join('\n'),
+      sintesi_testuale: doc.ocr_raw_text || doc.extracted_data?.sintesi_testuale || '',
+      pressione_arteriosa: doc.extracted_data?.dati_clinici?.parametri_vitali?.pressione_arteriosa || '',
+      frequenza_cardiaca: doc.extracted_data?.dati_clinici?.parametri_vitali?.frequenza_cardiaca || '',
+      saturazione: doc.extracted_data?.dati_clinici?.parametri_vitali?.saturazione_ossigeno || '',
+    });
+  };
+
+  // Salva modifiche manuali al referto
+  const handleSaveDocEdit = async () => {
+    if (!selectedDoc) return;
+    setIsSavingEdit(true);
+    try {
+      const updatedExtracted = {
+        ...selectedDoc.extracted_data,
+        documento: {
+          ...selectedDoc.extracted_data?.documento,
+          tipo_documento: editFormData.document_type,
+          data_documento: editFormData.detected_date,
+          struttura_sanitaria: editFormData.facility,
+          medico_refertante: editFormData.medico_refertante
+        },
+        dati_clinici: {
+          ...selectedDoc.extracted_data?.dati_clinici,
+          diagnosi_patologie: editFormData.diagnosi_patologie.split('\n').map((s: string) => s.trim()).filter(Boolean),
+          parametri_vitali: {
+            ...selectedDoc.extracted_data?.dati_clinici?.parametri_vitali,
+            pressione_arteriosa: editFormData.pressione_arteriosa,
+            frequenza_cardiaca: editFormData.frequenza_cardiaca,
+            saturazione_ossigeno: editFormData.saturazione
+          }
+        },
+        sintesi_testuale: editFormData.sintesi_testuale
+      };
+
+      const updated = await updateDocumentDetails(selectedDoc.id, {
+        document_type: editFormData.document_type,
+        detected_date: editFormData.detected_date,
+        facility: editFormData.facility,
+        medico_refertante: editFormData.medico_refertante,
+        extracted_data: updatedExtracted
+      });
+
+      setSelectedDoc(updated);
+      setIsEditing(false);
+      await loadDataFromCloud();
+      setSuccessMessage('Referto modificato e salvato con successo!');
+    } catch (err: any) {
+      alert('Errore nel salvataggio: ' + err.message);
+    } finally {
+      setIsSavingEdit(false);
+    }
+  };
+
+  // Cancella singolo referto
+  const handleDeleteSingleDoc = async (id: string) => {
+    if (!window.confirm('Vuoi davvero rimuovere questo referto?')) return;
+    try {
+      await deleteDocument(id);
+      setSelectedDoc(null);
+      await loadDataFromCloud();
+      setSuccessMessage('Referto rimosso.');
+    } catch (err: any) {
+      alert('Errore eliminazione: ' + err.message);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 pb-16">
       {/* Header */}
@@ -119,23 +200,20 @@ export default function App() {
             </div>
             <div>
               <h1 className="font-bold text-lg text-slate-800 leading-tight">SaluteVault • Modulo 1</h1>
-              <p className="text-xs text-slate-500 font-medium">Vision OCR & Cartella Clinica Cloud</p>
+              <p className="text-xs text-slate-500 font-medium">Archivio Referti & Cartella Clinica</p>
             </div>
           </div>
 
           <div className="flex items-center space-x-2">
-            <button
-              onClick={() => setShowKeyModal(true)}
-              className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100 transition cursor-pointer"
-            >
-              <Sparkles className="w-3.5 h-3.5 mr-1 text-blue-600" />
-              {getGeminiApiKey() ? 'API Key Attiva' : 'Configura Gemini Key'}
-            </button>
+            <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+              <span className="w-1.5 h-1.5 rounded-full mr-1.5 bg-emerald-500"></span>
+              Cloud Connesso
+            </span>
 
             <button 
               onClick={handleReset} 
               title="Azzera dati e ricomincia"
-              className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition"
+              className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition cursor-pointer"
             >
               <Trash2 className="w-4 h-4" />
             </button>
@@ -146,20 +224,20 @@ export default function App() {
       {/* Main Content */}
       <main className="max-w-6xl mx-auto px-4 mt-6 grid grid-cols-1 lg:grid-cols-12 gap-8">
         
-        {/* Colonna Sinistra: Upload & Documenti (5 colonne) */}
+        {/* Colonna Sinistra: Upload & Lista Referti (5 colonne) */}
         <div className="lg:col-span-5 space-y-6">
           
           {/* Upload Card */}
           <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
             <h2 className="text-base font-semibold text-slate-800 flex items-center space-x-2 mb-2">
               <Camera className="w-5 h-5 text-blue-600" />
-              <span>Scatta Foto o Carica Referto</span>
+              <span>Aggiungi Nuovo Referto</span>
             </h2>
             <p className="text-xs text-slate-500 mb-5 leading-relaxed">
-              Fotografa una ricetta, esame o lettera di dimissione dal tuo smartphone. Il modello Vision LLM leggerà il testo ed estrarrà i dati clinici.
+              Scatta o seleziona una o più foto (anche referti multipagina). I dati verranno estratti automaticamente.
             </p>
 
-            {/* Dropzone / Bottone Smartphone */}
+            {/* Dropzone Multi-Foto */}
             <div 
               onClick={() => !isProcessing && fileInputRef.current?.click()}
               className={`border-2 border-dashed rounded-2xl p-6 text-center cursor-pointer transition ${
@@ -213,49 +291,80 @@ export default function App() {
             )}
           </div>
 
-          {/* Lista Documenti Indicizzati */}
+          {/* SEZIONE REFERTI CARICATI CON ANTEPRIMA */}
           <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm">
-            <h3 className="font-semibold text-sm text-slate-800 flex items-center space-x-2 mb-4">
-              <FileText className="w-4 h-4 text-slate-500" />
-              <span>Documenti Indicizzati Online ({documents.length})</span>
-            </h3>
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="font-bold text-sm text-slate-800 flex items-center space-x-2">
+                <FileText className="w-4 h-4 text-blue-600" />
+                <span>I Tuoi Referti Clinici ({documents.length})</span>
+              </h3>
+              <span className="text-[11px] text-slate-400 font-medium">Clicca per aprire o modificare</span>
+            </div>
 
             {documents.length === 0 ? (
               <div className="text-center py-8 text-slate-400 text-xs">
-                Nessun documento nel cloud. Scatta la prima foto per iniziare.
+                Nessun referto ancora caricato. Scatta la prima foto per iniziare l'archivio.
               </div>
             ) : (
               <div className="space-y-3">
-                {documents.map((doc, idx) => (
-                  <div 
-                    key={doc.id || idx}
-                    className="p-3 border border-slate-200 rounded-xl hover:border-blue-400 transition cursor-pointer bg-slate-50/50 hover:bg-white"
-                    onClick={() => setSelectedDoc(doc)}
-                  >
-                    <div className="flex items-start justify-between">
-                      <div className="flex items-center space-x-2.5">
-                        <div className="w-8 h-8 rounded-lg bg-blue-100 text-blue-600 flex items-center justify-center flex-shrink-0">
-                          <FileText className="w-4 h-4" />
+                {documents.map((doc, idx) => {
+                  const medico = doc.extracted_data?.documento?.medico_refertante;
+                  const rawFiles = doc.extracted_data?._fileUrls || (doc.file_url ? [doc.file_url] : []);
+                  const previewImg = rawFiles[0];
+
+                  return (
+                    <div 
+                      key={doc.id || idx}
+                      onClick={() => handleOpenDoc(doc)}
+                      className="p-3.5 border border-slate-200 rounded-xl hover:border-blue-500 hover:shadow-md transition cursor-pointer bg-white group"
+                    >
+                      <div className="flex items-start space-x-3">
+                        {/* Thumbnail o icona */}
+                        {previewImg && previewImg.startsWith('blob:') ? (
+                          <div className="w-14 h-14 rounded-lg bg-slate-100 overflow-hidden flex-shrink-0 border border-slate-200">
+                            <img src={previewImg} alt="Preview" className="w-full h-full object-cover" />
+                          </div>
+                        ) : (
+                          <div className="w-14 h-14 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center flex-shrink-0 border border-blue-100">
+                            <FileText className="w-7 h-7" />
+                          </div>
+                        )}
+
+                        {/* Info principali: Titolo, Data, Medico, Ospedale */}
+                        <div className="flex-1 min-w-0">
+                          <h4 className="text-xs font-bold text-slate-800 group-hover:text-blue-600 transition truncate">
+                            {doc.document_type || 'Referto Medico'}
+                          </h4>
+
+                          <div className="flex items-center space-x-3 text-[11px] text-slate-500 mt-1">
+                            {doc.detected_date && (
+                              <span className="flex items-center space-x-1">
+                                <Calendar className="w-3 h-3 text-slate-400" />
+                                <span>{doc.detected_date}</span>
+                              </span>
+                            )}
+                            {medico && (
+                              <span className="truncate">
+                                Dott. <strong className="text-slate-700">{medico}</strong>
+                              </span>
+                            )}
+                          </div>
+
+                          {doc.facility && (
+                            <p className="text-[11px] text-slate-400 mt-1 flex items-center space-x-1 truncate">
+                              <Building2 className="w-3 h-3 text-slate-400 flex-shrink-0" />
+                              <span className="truncate">{doc.facility}</span>
+                            </p>
+                          )}
                         </div>
-                        <div>
-                          <p className="text-xs font-semibold text-slate-800 line-clamp-1">{doc.file_name}</p>
-                          <p className="text-[11px] text-slate-500 flex items-center space-x-1 mt-0.5">
-                            <span>{doc.document_type || 'Referto'}</span>
-                            {doc.detected_date && <span>• {doc.detected_date}</span>}
-                          </p>
+
+                        <div className="self-center">
+                          <ChevronRight className="w-5 h-5 text-slate-300 group-hover:text-blue-600 transition" />
                         </div>
                       </div>
-                      <Eye className="w-4 h-4 text-slate-400 hover:text-blue-600" />
                     </div>
-
-                    {doc.facility && (
-                      <p className="text-[11px] text-slate-500 mt-2 flex items-center space-x-1">
-                        <Building2 className="w-3 h-3 text-slate-400" />
-                        <span className="truncate">{doc.facility}</span>
-                      </p>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -443,88 +552,246 @@ export default function App() {
         </div>
       </main>
 
-      {/* Modal Dettaglio Documento */}
+      {/* MODALE DI DETTAGLIO REFERTO: VISUALIZZAZIONE IMMAGINI + MODIFICA DATI */}
       {selectedDoc && (
-        <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[85vh] flex flex-col overflow-hidden shadow-2xl">
-            <div className="p-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
-              <div>
-                <h3 className="font-bold text-slate-800 text-sm">{selectedDoc.file_name}</h3>
-                <p className="text-xs text-slate-500">{selectedDoc.document_type} • {selectedDoc.detected_date || 'Data n/d'}</p>
-              </div>
-              <button 
-                onClick={() => setSelectedDoc(null)}
-                className="text-slate-400 hover:text-slate-700 text-sm font-bold px-2 py-1"
-              >
-                ✕
-              </button>
-            </div>
-
-            <div className="p-6 overflow-y-auto space-y-4">
-              <div>
-                <h4 className="text-xs font-bold text-slate-600 uppercase mb-2">Dati Estratti da Gemini Vision (JSON)</h4>
-                <pre className="bg-slate-900 text-emerald-400 p-4 rounded-xl text-xs font-mono overflow-x-auto max-h-80">
-                  {JSON.stringify(selectedDoc.extracted_data, null, 2)}
-                </pre>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Modal Inserimento Gemini Key */}
-      {showKeyModal && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
-            <div className="flex items-center space-x-3 text-blue-600">
-              <div className="w-10 h-10 rounded-xl bg-blue-100 flex items-center justify-center">
-                <Sparkles className="w-5 h-5" />
+          <div className="bg-white rounded-2xl max-w-3xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+            
+            {/* Header Modale */}
+            <div className="p-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+              <div className="flex items-center space-x-2">
+                <FileText className="w-5 h-5 text-blue-600" />
+                <div>
+                  <h3 className="font-bold text-slate-800 text-sm">
+                    {isEditing ? 'Modifica Dati Referto' : selectedDoc.document_type || 'Dettaglio Referto'}
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    {selectedDoc.file_name} • Caricato il {new Date(selectedDoc.created_at).toLocaleDateString('it-IT')}
+                  </p>
+                </div>
               </div>
-              <div>
-                <h3 className="font-bold text-slate-800 text-base">Configura Gemini Vision</h3>
-                <p className="text-xs text-slate-500">Motore OCR medico ad alta precisione</p>
-              </div>
-            </div>
 
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Inserisci la tua chiave Google Gemini API (salvata in sicurezza solo sul tuo dispositivo).
-            </p>
+              <div className="flex items-center space-x-2">
+                {!isEditing ? (
+                  <button 
+                    onClick={() => setIsEditing(true)}
+                    className="inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-semibold bg-blue-50 text-blue-700 hover:bg-blue-100 transition cursor-pointer"
+                  >
+                    <Edit3 className="w-3.5 h-3.5 mr-1" />
+                    <span>Modifica Dati</span>
+                  </button>
+                ) : (
+                  <button 
+                    onClick={() => setIsEditing(false)}
+                    className="inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-200 transition cursor-pointer"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5 mr-1" />
+                    <span>Annulla</span>
+                  </button>
+                )}
 
-            <div>
-              <label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block mb-1">
-                Gemini API Key
-              </label>
-              <input 
-                type="text"
-                placeholder="AIzaSy..."
-                value={geminiKeyInput}
-                onChange={(e) => setGeminiKeyInput(e.target.value)}
-                className="w-full text-xs font-mono p-3 bg-slate-50 border border-slate-300 rounded-xl focus:outline-none focus:border-blue-500"
-              />
-            </div>
-
-            <div className="flex items-center justify-end space-x-2 pt-2">
-              {getGeminiApiKey() && (
-                <button
-                  onClick={() => setShowKeyModal(false)}
-                  className="px-4 py-2 text-xs font-semibold text-slate-500 hover:text-slate-700"
+                <button 
+                  onClick={() => handleDeleteSingleDoc(selectedDoc.id)}
+                  title="Elimina questo referto"
+                  className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition cursor-pointer"
                 >
-                  Annulla
+                  <Trash2 className="w-4 h-4" />
                 </button>
+
+                <button 
+                  onClick={() => setSelectedDoc(null)}
+                  className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg transition cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            {/* Corpo Modale */}
+            <div className="p-6 overflow-y-auto space-y-6">
+              
+              {/* 1. ANTEPRIMA IMMAGINI DEL REFERTO */}
+              <div>
+                <h4 className="text-xs font-bold text-slate-700 uppercase tracking-wider mb-2 flex items-center space-x-1">
+                  <Camera className="w-4 h-4 text-blue-600" />
+                  <span>Foto del Documento</span>
+                </h4>
+
+                {selectedDoc.extracted_data?._fileUrls && selectedDoc.extracted_data._fileUrls.length > 0 ? (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    {selectedDoc.extracted_data._fileUrls.map((imgUrl: string, idx: number) => (
+                      <a 
+                        key={idx} 
+                        href={imgUrl} 
+                        target="_blank" 
+                        rel="noreferrer"
+                        className="group relative block aspect-3/4 rounded-xl overflow-hidden border border-slate-200 bg-slate-100 shadow-xs hover:border-blue-500 transition"
+                      >
+                        <img src={imgUrl} alt={`Pagina ${idx + 1}`} className="w-full h-full object-cover" />
+                        <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white text-xs font-semibold transition">
+                          <ExternalLink className="w-4 h-4 mr-1" /> Apri intera
+                        </div>
+                        <span className="absolute bottom-1.5 left-1.5 bg-black/60 text-white text-[10px] px-1.5 py-0.5 rounded-md">
+                          Pagina {idx + 1}
+                        </span>
+                      </a>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-500 flex items-center justify-between">
+                    <span>File registrato: <strong>{selectedDoc.file_name}</strong></span>
+                    {selectedDoc.file_url && selectedDoc.file_url.startsWith('http') && (
+                      <a 
+                        href={selectedDoc.file_url} 
+                        target="_blank" 
+                        rel="noreferrer"
+                        className="text-blue-600 font-semibold underline flex items-center space-x-1"
+                      >
+                        <span>Apri file originale</span>
+                        <ExternalLink className="w-3.5 h-3.5 ml-1" />
+                      </a>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* 2. MODALITÀ MODIFICA DATI vs VISUALIZZAZIONE DETTAGLI */}
+              {isEditing ? (
+                <div className="space-y-4 bg-slate-50 p-4 rounded-xl border border-slate-200">
+                  <h4 className="text-xs font-bold text-blue-700 uppercase tracking-wider mb-2">
+                    Modifica Campi Estratti dall'OCR
+                  </h4>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label className="text-[11px] font-bold text-slate-600 block mb-1">Tipo Referto</label>
+                      <input 
+                        type="text" 
+                        value={editFormData.document_type}
+                        onChange={(e) => setEditFormData({ ...editFormData, document_type: e.target.value })}
+                        className="w-full text-xs p-2.5 bg-white border border-slate-300 rounded-lg"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-[11px] font-bold text-slate-600 block mb-1">Data Referto</label>
+                      <input 
+                        type="text" 
+                        value={editFormData.detected_date}
+                        onChange={(e) => setEditFormData({ ...editFormData, detected_date: e.target.value })}
+                        className="w-full text-xs p-2.5 bg-white border border-slate-300 rounded-lg"
+                        placeholder="DD/MM/YYYY"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-[11px] font-bold text-slate-600 block mb-1">Medico Refertante</label>
+                      <input 
+                        type="text" 
+                        value={editFormData.medico_refertante}
+                        onChange={(e) => setEditFormData({ ...editFormData, medico_refertante: e.target.value })}
+                        className="w-full text-xs p-2.5 bg-white border border-slate-300 rounded-lg"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-[11px] font-bold text-slate-600 block mb-1">Struttura Sanitaria</label>
+                      <input 
+                        type="text" 
+                        value={editFormData.facility}
+                        onChange={(e) => setEditFormData({ ...editFormData, facility: e.target.value })}
+                        className="w-full text-xs p-2.5 bg-white border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="text-[11px] font-bold text-slate-600 block mb-1">
+                      Patologie & Diagnosi (una per riga)
+                    </label>
+                    <textarea 
+                      rows={3}
+                      value={editFormData.diagnosi_patologie}
+                      onChange={(e) => setEditFormData({ ...editFormData, diagnosi_patologie: e.target.value })}
+                      className="w-full text-xs p-2.5 bg-white border border-slate-300 rounded-lg font-mono"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="text-[11px] font-bold text-slate-600 block mb-1">Sintesi Clinica</label>
+                    <textarea 
+                      rows={3}
+                      value={editFormData.sintesi_testuale}
+                      onChange={(e) => setEditFormData({ ...editFormData, sintesi_testuale: e.target.value })}
+                      className="w-full text-xs p-2.5 bg-white border border-slate-300 rounded-lg"
+                    />
+                  </div>
+
+                  <div className="flex justify-end space-x-2 pt-2">
+                    <button 
+                      onClick={() => setIsEditing(false)}
+                      className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-200 rounded-lg"
+                    >
+                      Annulla
+                    </button>
+                    <button 
+                      onClick={handleSaveDocEdit}
+                      disabled={isSavingEdit}
+                      className="px-5 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-sm flex items-center space-x-1 cursor-pointer"
+                    >
+                      <Save className="w-3.5 h-3.5 mr-1" />
+                      <span>{isSavingEdit ? 'Salvataggio...' : 'Salva Modifiche'}</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {/* Dettagli strutturati in visualizzazione */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                      <p className="text-[10px] text-slate-400 uppercase font-semibold">Data</p>
+                      <p className="text-xs font-bold text-slate-800 mt-0.5">{selectedDoc.detected_date || 'Non specificata'}</p>
+                    </div>
+                    <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                      <p className="text-[10px] text-slate-400 uppercase font-semibold">Medico</p>
+                      <p className="text-xs font-bold text-slate-800 mt-0.5 truncate">
+                        {selectedDoc.extracted_data?.documento?.medico_refertante || 'Non specificato'}
+                      </p>
+                    </div>
+                    <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl sm:col-span-2">
+                      <p className="text-[10px] text-slate-400 uppercase font-semibold">Struttura</p>
+                      <p className="text-xs font-bold text-slate-800 mt-0.5 truncate">
+                        {selectedDoc.facility || 'Non specificata'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Diagnosi rilevate in questo referto */}
+                  {selectedDoc.extracted_data?.dati_clinici?.diagnosi_patologie?.length > 0 && (
+                    <div>
+                      <h5 className="text-[11px] font-bold text-slate-600 uppercase mb-2">Diagnosi in questo referto</h5>
+                      <div className="flex flex-wrap gap-1.5">
+                        {selectedDoc.extracted_data.dati_clinici.diagnosi_patologie.map((d: string, i: number) => (
+                          <span key={i} className="px-2.5 py-1 bg-amber-50 text-amber-800 border border-amber-200 rounded-lg text-xs font-medium">
+                            {d}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Sintesi */}
+                  {selectedDoc.ocr_raw_text && (
+                    <div className="p-3 bg-blue-50/60 border border-blue-100 rounded-xl">
+                      <h5 className="text-[11px] font-bold text-blue-900 uppercase mb-1 flex items-center space-x-1">
+                        <Sparkles className="w-3 h-3 text-blue-600" />
+                        <span>Sintesi Documento</span>
+                      </h5>
+                      <p className="text-xs text-slate-700 leading-relaxed">{selectedDoc.ocr_raw_text}</p>
+                    </div>
+                  )}
+                </div>
               )}
-              <button
-                onClick={() => {
-                  if (!geminiKeyInput.trim()) {
-                    alert('Inserisci una chiave valida');
-                    return;
-                  }
-                  setGeminiApiKey(geminiKeyInput);
-                  setShowKeyModal(false);
-                }}
-                className="px-5 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-xl shadow-md transition cursor-pointer"
-              >
-                Salva & Inizia
-              </button>
             </div>
           </div>
         </div>

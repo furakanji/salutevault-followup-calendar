@@ -148,9 +148,9 @@ export async function extractWithGeminiVision(files: File | File[]) {
 /**
  * Salva o aggiorna il profilo paziente nel database Supabase
  */
-export async function syncPatientWithSupabase(extracted: any, fileUrl: string, fileName: string) {
+export async function syncPatientWithSupabase(extracted: any, fileUrl: string, fileName: string, fileUrls: string[] = []) {
   const { paziente, dati_clinici, documento, sintesi_testuale } = extracted;
-  const codicePaziente = paziente.codice_fiscale || (paziente.nome_completo ? paziente.nome_completo.replace(/\s+/g, '_').toUpperCase() : 'PAZIENTE_DEFAULT');
+  const codicePaziente = paziente?.codice_fiscale || (paziente?.nome_completo ? paziente.nome_completo.replace(/\s+/g, '_').toUpperCase() : 'PAZIENTE_DEFAULT');
 
   // Cerca se esiste già un profilo
   const { data: existingProfiles } = await supabase
@@ -168,15 +168,15 @@ export async function syncPatientWithSupabase(extracted: any, fileUrl: string, f
 
   const profilePayload = {
     codice_paziente: codicePaziente,
-    nome: paziente.nome || existing?.nome || null,
-    cognome: paziente.cognome || existing?.cognome || null,
-    nome_completo: paziente.nome_completo || (paziente.nome && paziente.cognome ? `${paziente.nome} ${paziente.cognome}` : existing?.nome_completo) || null,
-    codice_fiscale: paziente.codice_fiscale || existing?.codice_fiscale || null,
-    sesso: paziente.sesso || existing?.sesso || null,
-    data_nascita: paziente.data_nascita || existing?.data_nascita || null,
-    eta: paziente.eta || existing?.eta || null,
-    medico_curante: paziente.medico_curante || existing?.medico_curante || null,
-    struttura_riferimento: documento.struttura_sanitaria || existing?.struttura_riferimento || null,
+    nome: paziente?.nome || existing?.nome || null,
+    cognome: paziente?.cognome || existing?.cognome || null,
+    nome_completo: paziente?.nome_completo || (paziente?.nome && paziente?.cognome ? `${paziente.nome} ${paziente.cognome}` : existing?.nome_completo) || null,
+    codice_fiscale: paziente?.codice_fiscale || existing?.codice_fiscale || null,
+    sesso: paziente?.sesso || existing?.sesso || null,
+    data_nascita: paziente?.data_nascita || existing?.data_nascita || null,
+    eta: paziente?.eta || existing?.eta || null,
+    medico_curante: paziente?.medico_curante || existing?.medico_curante || null,
+    struttura_riferimento: documento?.struttura_sanitaria || existing?.struttura_riferimento || null,
     
     diagnosi_patologie: mergeLists(existing?.diagnosi_patologie, dati_clinici?.diagnosi_patologie),
     terapie_in_corso: [...(existing?.terapie_in_corso || []), ...(dati_clinici?.terapie_in_corso || [])],
@@ -218,7 +218,10 @@ export async function syncPatientWithSupabase(extracted: any, fileUrl: string, f
       document_type: documento?.tipo_documento || 'Referto Clinico',
       facility: documento?.struttura_sanitaria || null,
       detected_date: documento?.data_documento || null,
-      extracted_data: extracted,
+      extracted_data: {
+        ...extracted,
+        _fileUrls: fileUrls
+      },
       ocr_raw_text: sintesi_testuale || ''
     }])
     .select()
@@ -226,3 +229,43 @@ export async function syncPatientWithSupabase(extracted: any, fileUrl: string, f
 
   return { profile: savedProfile, document: savedDoc };
 }
+
+/**
+ * Aggiorna i dati del referto modificati dall'utente
+ */
+export async function updateDocumentDetails(documentId: string, updatedFields: {
+  document_type: string;
+  detected_date: string;
+  medico_refertante: string;
+  facility: string;
+  extracted_data: any;
+}) {
+  const { data, error } = await supabase
+    .from('clinical_documents')
+    .update({
+      document_type: updatedFields.document_type,
+      detected_date: updatedFields.detected_date,
+      facility: updatedFields.facility,
+      extracted_data: updatedFields.extracted_data
+    })
+    .eq('id', documentId)
+    .select()
+    .single();
+
+  if (error) throw error;
+  return data;
+}
+
+/**
+ * Elimina un singolo referto
+ */
+export async function deleteDocument(documentId: string) {
+  const { error } = await supabase
+    .from('clinical_documents')
+    .delete()
+    .eq('id', documentId);
+
+  if (error) throw error;
+  return true;
+}
+
