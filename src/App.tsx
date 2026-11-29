@@ -21,9 +21,8 @@ export default function App() {
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [selectedDoc, setSelectedDoc] = useState<any>(null);
   const [geminiKeyInput, setGeminiKeyInput] = useState<string>(getGeminiApiKey());
-  const [showKeyModal, setShowKeyModal] = useState<boolean>(!getGeminiApiKey());
+  const [showKeyModal, setShowKeyModal] = useState<boolean>(false);
 
-  
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Carica i dati salvati su Supabase
@@ -58,32 +57,33 @@ export default function App() {
     loadDataFromCloud();
   }, []);
 
-  // Gestione scatto/selezione foto
+  // Gestione scatto/selezione foto (singola o multipla)
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0) return;
 
+    const files = Array.from(fileList);
     setIsProcessing(true);
     setErrorMessage(null);
     setSuccessMessage(null);
-    setStatusMessage('1/3 Lettura del documento con Gemini Vision OCR...');
+    setStatusMessage(`1/3 Analisi di ${files.length} pagina/e con Gemini Vision OCR...`);
 
     try {
-      // 1. Esegui Vision OCR
-      const extracted = await extractWithGeminiVision(file);
-      console.log('Dati estratti:', extracted);
+      // 1. Esegui Vision OCR su tutti i file selezionati contemporaneamente
+      const extracted = await extractWithGeminiVision(files);
+      console.log('Dati estratti con successo:', extracted);
 
       setStatusMessage('2/3 Salvataggio dati e sincronizzazione su Supabase Cloud...');
       
-      // 2. Crea un Object URL o carica su Supabase
-      const localUrl = URL.createObjectURL(file);
-      const res = await syncPatientWithSupabase(extracted, localUrl, file.name);
+      const fileNames = files.map(f => f.name).join(', ');
+      const localUrl = URL.createObjectURL(files[0]);
+      const res = await syncPatientWithSupabase(extracted, localUrl, fileNames);
 
       setStatusMessage('3/3 Scheda paziente aggiornata con successo!');
       if (res.profile) setProfile(res.profile);
       await loadDataFromCloud();
 
-      setSuccessMessage(`Referto "${file.name}" analizzato con successo! Scheda aggiornata.`);
+      setSuccessMessage(`${files.length} pagina/e elaborate con successo! Scheda paziente aggiornata.`);
     } catch (err: any) {
       console.error('Errore elaborazione:', err);
       setErrorMessage(err.message || 'Errore durante la scansione o il salvataggio.');
@@ -172,7 +172,7 @@ export default function App() {
                 ref={fileInputRef}
                 type="file" 
                 accept="image/*,application/pdf"
-                capture="environment"
+                multiple
                 className="hidden" 
                 onChange={handleFileChange}
                 disabled={isProcessing}
@@ -190,8 +190,8 @@ export default function App() {
                     <div className="w-14 h-14 rounded-2xl bg-blue-100 text-blue-600 flex items-center justify-center mb-3 shadow-inner">
                       <Camera className="w-7 h-7" />
                     </div>
-                    <p className="text-sm font-bold text-slate-800">Tocca qui per scattare una foto</p>
-                    <p className="text-xs text-slate-400 mt-1">oppure seleziona un file dalla galleria / PDF</p>
+                    <p className="text-sm font-bold text-slate-800">Tocca qui per scattare o scegliere le foto</p>
+                    <p className="text-xs text-slate-400 mt-1">Puoi selezionare più pagine contemporaneamente</p>
                   </>
                 )}
               </div>
