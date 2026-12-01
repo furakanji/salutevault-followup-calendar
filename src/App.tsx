@@ -1,11 +1,11 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   FileText, CheckCircle2, AlertTriangle, User, Activity,
   Pill, AlertCircle, RefreshCw, Sparkles, Building2, Stethoscope,
   Trash2, ShieldAlert, Camera, Edit3, Save, X, ExternalLink, Calendar,
   ChevronRight, ArrowLeft, Plus, Check, Clock, Microscope, ClipboardList,
   ShieldCheck, Copy, Printer, ChevronDown, ChevronUp, UserCheck, Upload, Search, History,
-  Share2, Lock, Eye, EyeOff, Link2
+  Share2, Lock, Eye, EyeOff, Link2, TrendingUp
 } from 'lucide-react';
 import {
   extractWithGeminiVision,
@@ -26,12 +26,15 @@ import {
   VerifiedPatientSummary,
   supabase
 } from './services/cloudClinicalService';
+import { extractComparativeLabTrends } from './utils/labTrends';
+import LabTrendsSection from './components/LabTrendsSection';
 
 type SectionKey =
   | 'summary'
   | 'upload'
   | 'referti'
   | 'timeline'
+  | 'trends'
   | 'esami'
   | 'terapie'
   | 'diagnosi'
@@ -154,6 +157,7 @@ export default function App() {
     upload: false,
     referti: false,
     timeline: false,
+    trends: false,
     esami: false,
     terapie: false,
     diagnosi: false,
@@ -201,7 +205,8 @@ export default function App() {
     setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const archiveKeys: SectionKey[] = ['referti', 'timeline', 'esami', 'terapie', 'diagnosi', 'parametri', 'allergie'];
+  const archiveKeys: SectionKey[] = ['referti', 'timeline', 'trends', 'esami', 'terapie', 'diagnosi', 'parametri', 'allergie'];
+  const labTrendsSeries = useMemo(() => extractComparativeLabTrends(documents), [documents]);
   const allArchiveOpen = archiveKeys.every((k) => openSections[k]);
   const toggleAllArchive = () => {
     const nextVal = !allArchiveOpen;
@@ -1691,6 +1696,26 @@ export default function App() {
               </div>
             )}
           </div>
+        </AccordionSection>
+
+        {/* 5b. ANDAMENTO ANALISI: TABELLE COMPARATIVE & GRAFICI NEL TEMPO (ESPANDIBILE) */}
+        <AccordionSection
+          title="Andamento Analisi: Tabelle & Grafici"
+          subtitle="Confronto cronologico e grafici per tutti i parametri con più esami"
+          icon={
+            <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-700 flex items-center justify-center">
+              <TrendingUp className="w-5 h-5" />
+            </div>
+          }
+          badge={
+            <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-blue-50 text-blue-700">
+              {labTrendsSeries.length} parametri
+            </span>
+          }
+          isOpen={openSections.trends}
+          onToggle={() => toggleSection('trends')}
+        >
+          <LabTrendsSection series={labTrendsSeries} />
         </AccordionSection>
 
         {/* 6. DATI ESAMI DI LABORATORIO & STRUMENTALI (ESPANDIBILE) */}
