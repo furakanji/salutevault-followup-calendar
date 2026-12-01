@@ -47,7 +47,9 @@ Restituisci ESCLUSIVAMENTE un JSON valido con questa struttura:
         "farmaco": string,
         "dosaggio": string | null,
         "posologia": string | null,
-        "indicazione": string | null
+        "indicazione": string | null,
+        "durata": string | null,
+        "stato_prescrizione": "in_corso" | "sospeso" | "concluso" | null
       }
     ],
     "allergie": string[],
@@ -743,5 +745,197 @@ ${finalText}
     physician_signoff: null
   };
 }
+
+export interface ReconciledTherapy {
+  farmaco: string;
+  dosaggio: string | null;
+  posologia: string | null;
+  indicazione: string | null;
+  stato: 'in_corso' | 'passato';
+  data_inizio: string | null;
+  data_fine: string | null;
+  durata: string;
+  motivo_stato: string;
+  fonte_referto: string;
+}
+
+export function splitTherapiesByStatus(therapies: any[] = []): {
+  inCorso: ReconciledTherapy[];
+  passati: ReconciledTherapy[];
+} {
+  const inCorso: ReconciledTherapy[] = [];
+  const passati: ReconciledTherapy[] = [];
+
+  (therapies || []).forEach((raw) => {
+    if (!raw) return;
+    if (typeof raw === 'string') {
+      inCorso.push({
+        farmaco: raw,
+        dosaggio: null,
+        posologia: null,
+        indicazione: null,
+        stato: 'in_corso',
+        data_inizio: null,
+        data_fine: null,
+        durata: 'Non specificata',
+        motivo_stato: 'Registrato nei referti',
+        fonte_referto: ''
+      });
+      return;
+    }
+    const item: ReconciledTherapy = {
+      farmaco: raw.farmaco || 'Farmaco',
+      dosaggio: raw.dosaggio || null,
+      posologia: raw.posologia || null,
+      indicazione: raw.indicazione || null,
+      stato: raw.stato === 'passato' ? 'passato' : 'in_corso',
+      data_inizio: raw.data_inizio || null,
+      data_fine: raw.data_fine || null,
+      durata: raw.durata || (raw.stato === 'passato' ? 'Durata conclusa' : 'Terapia continuativa'),
+      motivo_stato: raw.motivo_stato || '',
+      fonte_referto: raw.fonte_referto || ''
+    };
+    if (item.stato === 'passato') {
+      passati.push(item);
+    } else {
+      inCorso.push(item);
+    }
+  });
+
+  return { inCorso, passati };
+}
+
+/**
+ * Riconcilia automaticamente tutta la terapia farmacologica dallo storico cronologico dei referti.
+ * Classifica ogni farmaco in "in_corso" o "passato" tenendo conto di:
+ * - durate fisse prescritte (es. "per 8 giorni", "ciclo di 3 mesi") scadute rispetto alla data odierna/ultimo referto
+ * - sospensioni o sostituzioni esplicite riportate dai medici
+ * - farmaci procedurali/acuti (es. sedazione per esame invasivo)
+ * - farmaci non più presenti nelle liste terapeutiche complete più recenti
+ */
+export async function reconcileTherapiesFromDocuments(
+  profileId: string,
+  documents: any[]
+): Promise<{ terapie: ReconciledTherapy[]; updatedProfile: any }> {
+  const sorted = [...documents].sort((a, b) => {
+    const tA = parseItalianDate(a.detected_date) || parseItalianDate(a.extracted_data?.documento?.data_documento) || 0;
+    const tB = parseItalianDate(b.detected_date) || parseItalianDate(b.extracted_data?.documento?.data_documento) || 0;
+    return tA - tB;
+  });
+
+  const medTimeline = sorted
+    .map((d, idx) => {
+      const ed = d.extracted_data || {};
+      const dc = ed.dati_clinici || {};
+      const docInfo = ed.documento || {};
+      const hasMedInfo =
+        (dc.terapie_in_corso && dc.terapie_in_corso.length > 0) ||
+        (dc.raccomandazioni_followup && dc.raccomandazioni_followup.length > 0) ||
+        (ed.sintesi_dati_chiave && /terapi|sospes|farmac|mg|antibiot|antifung|ciclo|giorni|mesi|decalage/i.test(ed.sintesi_dati_chiave));
+
+      if (!hasMedInfo) return null;
+
+      const lines = [
+        `[${idx + 1}] DATA: ${d.detected_date || docInfo.data_documento || 'n/d'} | TIPO: ${d.document_type || 'Referto'} | MEDICO: ${docInfo.medico_refertante || 'n/d'}`
+      ];
+      if (dc.terapie_in_corso?.length) {
+        const ter = dc.terapie_in_corso.map((t: any) =>
+          typeof t === 'string'
+            ? t
+            : [t.farmaco, t.dosaggio, t.posologia, t.durata, t.indicazione, t.stato_prescrizione].filter(Boolean).join(' | ')
+        );
+        lines.push(`  TERAPIE: ${ter.join(' ; ')}`);
+      }
+      if (dc.raccomandazioni_followup?.length) {
+        lines.push(`  FOLLOW-UP/MODIFICHE: ${dc.raccomandazioni_followup.join(' | ')}`);
+      }
+      if (ed.sintesi_dati_chiave) {
+        lines.push(`  SINTESI: ${ed.sintesi_dati_chiave}`);
+      }
+      return lines.join('\n');
+    })
+    .filter(Boolean)
+    .join('\n\n');
+
+  if (!medTimeline.trim()) {
+    return { terapie: [], updatedProfile: null };
+  }
+
+  const todayIt = new Date().toLocaleDateString('it-IT');
+  const latestDocDate = sorted[sorted.length - 1]?.detected_date || todayIt;
+
+  const prompt = `
+Sei un Farmacologo Clinico e Medico Internista esperto in riconciliazione terapeutica (Medication Reconciliation).
+Analizza l'intera cronologia farmacologica del paziente (dal referto più remoto al più recente) e restituisci una lista pulita, deduplicata e rigorosamente fedele ai referti, suddividendo ogni farmaco in "in_corso" oppure "passato".
+
+DATA ODIERNA DI RIFERIMENTO: ${todayIt}
+DATA ULTIMO REFERTO IN ARCHIVIO: ${latestDocDate}
+
+REGOLE TASSATIVE DI RICONCILIAZIONE:
+1. ZERO INVENZIONI: usa solo farmaci, dosaggi, durate e date effettivamente presenti nei referti.
+2. DURATA FISSA SCADUTA -> "passato": se un farmaco è stato prescritto per una durata determinata (es. "per 8 giorni", "ciclo di 3 mesi", "per 1 mese") e tale periodo è ormai concluso rispetto alla data odierna o ai referti successivi, classificalo come "passato" indicando la durata esatta e le date (es. "8 giorni (02/12/2025 – 10/12/2025)").
+3. SOSPENSIONE O SOSTITUZIONE ESPLICITA -> "passato": se un referto indica sospensione (es. "Sospensione terapia antifungina", "Sospensione Frequil") o sostituzione con altro farmaco, classificalo come "passato" con data_fine e motivo_stato.
+4. FARMACI PROCEDURALI / ACUTI -> "passato": sedazioni da procedura (es. Fentanest, Midazolam in broncoscopia) o farmaci acuti post-procedura (es. Tranex) sono "passato" con durata "Singola procedura (data)" o "Uso acuto post-procedura".
+5. FARMACI NON PIÙ PRESENTI NELLE LISTE COMPLETE PIÙ RECENTI -> "passato": se un farmaco compariva in vecchi referti (es. 2022 o inizio 2025) ed è assente dalle ricognizioni terapeutiche complete più recenti (es. 2026) perché sostituito o interrotto, classificalo come "passato" indicando il periodo documentato.
+6. DEDUPLICAZIONE SINONIMI & REFUSI OCR: unifica nomi commerciali/principi attivi equivalenti (es. Xarelto 15 mg passato -> Rivaroxaban 20 mg in corso; Deltacortene 25 mg -> Prednisone 5 mg in decalage; correggi eventuali refusi di fusione OCR come "Forxiga 20712,5" separando Forxiga e Olprezide 20/12,5 mg se entrambi presenti negli altri referti).
+7. DURATA SEMPRE COMPILATA:
+   - Per "in_corso": indica da quando è documentato e la natura (es. "In corso dal 23/07/2025 (~16 mesi)", "Cronica, documentata dal 26/10/2022 (> 4 anni)", "Al bisogno (dal 09/05/2025)", "In corso (in decalage, da 12/2024)").
+   - Per "passato": indica la durata effettiva o prescritta e l'intervallo temporale (es. "8 giorni (02/12/2025 – 10/12/2025)", "~3,5 mesi (18/12/2025 – 09/04/2026)", "Singola procedura (17/11/2025)").
+
+Restituisci ESCLUSIVAMENTE un array JSON valido (senza \`\`\`json) di oggetti con questa struttura esatta:
+[
+  {
+    "farmaco": string,
+    "dosaggio": string | null,
+    "posologia": string | null,
+    "indicazione": string | null,
+    "stato": "in_corso" | "passato",
+    "data_inizio": string | null,
+    "data_fine": string | null,
+    "durata": string,
+    "motivo_stato": string,
+    "fonte_referto": string
+  }
+]
+
+CRONOLOGIA TERAPEUTICA DAI REFERTI:
+${medTimeline}
+`;
+
+  let rawText = await callGeminiText(prompt);
+  if (rawText.startsWith('```json')) {
+    rawText = rawText.replace(/^```json/, '').replace(/```$/, '').trim();
+  } else if (rawText.startsWith('```')) {
+    rawText = rawText.replace(/^```/, '').replace(/```$/, '').trim();
+  }
+
+  const parsed: ReconciledTherapy[] = JSON.parse(rawText);
+  const normalized: ReconciledTherapy[] = (Array.isArray(parsed) ? parsed : []).map((item) => ({
+    farmaco: item.farmaco || 'Farmaco',
+    dosaggio: item.dosaggio || null,
+    posologia: item.posologia || null,
+    indicazione: item.indicazione || null,
+    stato: item.stato === 'passato' ? 'passato' : 'in_corso',
+    data_inizio: item.data_inizio || null,
+    data_fine: item.data_fine || null,
+    durata: item.durata || (item.stato === 'passato' ? 'Conclusa' : 'In corso'),
+    motivo_stato: item.motivo_stato || '',
+    fonte_referto: item.fonte_referto || ''
+  }));
+
+  const { data: updatedProfile, error } = await supabase
+    .from('patient_profiles')
+    .update({
+      terapie_in_corso: normalized,
+      updated_at: new Date().toISOString()
+    })
+    .eq('id', profileId)
+    .select()
+    .single();
+
+  if (error) throw error;
+  return { terapie: normalized, updatedProfile };
+}
+
 
 

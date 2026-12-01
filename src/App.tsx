@@ -4,7 +4,7 @@ import {
   Pill, AlertCircle, RefreshCw, Sparkles, Building2, Stethoscope,
   Trash2, ShieldAlert, Camera, Edit3, Save, X, ExternalLink, Calendar,
   ChevronRight, ArrowLeft, Plus, Check, Clock, Microscope, ClipboardList,
-  ShieldCheck, Copy, Printer, ChevronDown, ChevronUp, UserCheck, Upload, Search
+  ShieldCheck, Copy, Printer, ChevronDown, ChevronUp, UserCheck, Upload, Search, History
 } from 'lucide-react';
 import {
   extractWithGeminiVision,
@@ -16,6 +16,8 @@ import {
   parseStoredPatientSummary,
   generateAndAuditPatientSummary,
   savePatientSummaryToSupabase,
+  reconcileTherapiesFromDocuments,
+  splitTherapiesByStatus,
   VerifiedPatientSummary,
   supabase
 } from './services/cloudClinicalService';
@@ -125,6 +127,10 @@ export default function App() {
 
   // Ricerca rapida nella lista referti
   const [docSearchQuery, setDocSearchQuery] = useState('');
+
+  // Riconciliazione terapia farmacologica (in corso vs passati)
+  const [isReconcilingTherapies, setIsReconcilingTherapies] = useState(false);
+  const [therapyFilter, setTherapyFilter] = useState<'tutti' | 'in_corso' | 'passati'>('tutti');
 
   // Patient Summary clinica (max 1000 parole) + Audit di coerenza
   const [patientSummary, setPatientSummary] = useState<VerifiedPatientSummary | null>(null);
@@ -394,7 +400,28 @@ export default function App() {
     setStagedPages([]);
   };
 
-  // Avvia elaborazione OCR su tutte le pagine acquisite
+  // Terapie suddivise in "in corso" e "passati"
+  const { inCorso: activeTherapies, passati: pastTherapies } = splitTherapiesByStatus(profile?.terapie_in_corso || []);
+
+  // Verifica manuale della terapia farmacologica (in corso vs passati)
+  const handleReconcileTherapies = async () => {
+    if (!profile || documents.length === 0) return;
+    setIsReconcilingTherapies(true);
+    setErrorMessage(null);
+    try {
+      const { terapie, updatedProfile } = await reconcileTherapiesFromDocuments(profile.id, documents);
+      if (updatedProfile) setProfile(updatedProfile);
+      const { inCorso, passati } = splitTherapiesByStatus(terapie);
+      setSuccessMessage(`Terapia farmacologica verificata: ${inCorso.length} in corso, ${passati.length} passati.`);
+    } catch (err: any) {
+      console.error('Errore riconciliazione terapie:', err);
+      setErrorMessage(err.message || 'Errore durante la verifica della terapia farmacologica.');
+    } finally {
+      setIsReconcilingTherapies(false);
+    }
+  };
+
+  // Avvia elaborazione OCR su tutte le pagine acquisite + verifica automatica terapia farmacologica
   const handleStartProcessing = async () => {
     if (stagedPages.length === 0) return;
 
@@ -405,25 +432,46 @@ export default function App() {
     setSuccessMessage(null);
 
     try {
-      setStatusMessage(`1/3 Ottimizzazione e caricamento permanente di ${files.length} pagina/e su Supabase...`);
+      setStatusMessage(`1/4 Ottimizzazione e caricamento permanente di ${files.length} pagina/e su Supabase...`);
       const { publicUrls, base64List } = await uploadImagesToCloudStorage(files);
       const persistentUrls = publicUrls.length > 0 ? publicUrls : files.map((f) => URL.createObjectURL(f));
 
-      setStatusMessage(`2/3 Lettura del referto ed estrazione sintesi con Gemini Vision OCR...`);
+      setStatusMessage(`2/4 Lettura del referto ed estrazione sintesi con Gemini Vision OCR...`);
       const extracted = await extractWithGeminiVision(files, base64List);
 
-      setStatusMessage('3/3 Aggiornamento Cartella Clinica Paziente su Supabase...');
+      setStatusMessage('3/4 Aggiornamento Cartella Clinica Paziente su Supabase...');
       const fileNames = files.map((f) => f.name).join(', ');
       const res = await syncPatientWithSupabase(extracted, persistentUrls[0], fileNames, persistentUrls);
 
-      if (res.profile) setProfile(res.profile);
+      // Recupera tutti i referti aggiornati per verificare e riconciliare automaticamente la terapia farmacologica
+      const { data: allDocs } = await supabase
+        .from('clinical_documents')
+        .select('*')
+        .order('created_at', { ascending: false });
+
+      let therapySummaryNote = '';
+      const activeProfileId = res.profile?.id || profile?.id;
+      if (activeProfileId && allDocs && allDocs.length > 0) {
+        setStatusMessage('4/4 Verifica automatica terapia farmacologica (in corso vs passati)...');
+        try {
+          const { terapie, updatedProfile } = await reconcileTherapiesFromDocuments(activeProfileId, allDocs);
+          if (updatedProfile) setProfile(updatedProfile);
+          const { inCorso, passati } = splitTherapiesByStatus(terapie);
+          therapySummaryNote = ` Terapie verificate: ${inCorso.length} in corso, ${passati.length} passati.`;
+        } catch (recErr) {
+          console.warn('Verifica automatica terapie non riuscita, mantenuti dati estratti:', recErr);
+        }
+      } else if (res.profile) {
+        setProfile(res.profile);
+      }
+
       await loadDataFromCloud();
 
       stagedPages.forEach((p) => URL.revokeObjectURL(p.previewUrl));
       setStagedPages([]);
 
       const tipo = extracted?.documento?.tipo_documento || 'Referto';
-      setSuccessMessage(`${tipo} elaborato! Dati chiave e scheda paziente aggiornati.`);
+      setSuccessMessage(`${tipo} elaborato!${therapySummaryNote}`);
     } catch (err: any) {
       console.error('Errore elaborazione:', err);
       setErrorMessage(err.message || 'Errore durante la scansione o il salvataggio.');
@@ -1396,52 +1444,197 @@ export default function App() {
           </div>
         </AccordionSection>
 
-        {/* 7. TERAPIE FARMACOLOGICHE IN CORSO (ESPANDIBILE) */}
+        {/* 7. TERAPIE FARMACOLOGICHE: IN CORSO vs PASSATI CON DURATA (ESPANDIBILE) */}
         {profile && (
           <AccordionSection
             title="Terapie Farmacologiche"
-            subtitle="Farmaci, dosaggi e posologie registrati nei referti"
+            subtitle="Aggiornata automaticamente a ogni nuovo referto (in corso vs passati)"
             icon={
               <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
                 <Pill className="w-5 h-5" />
               </div>
             }
             badge={
-              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700">
-                {profile.terapie_in_corso?.length || 0}
-              </span>
+              <div className="flex items-center gap-1">
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
+                  {activeTherapies.length} in corso
+                </span>
+                {pastTherapies.length > 0 && (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
+                    {pastTherapies.length} passati
+                  </span>
+                )}
+              </div>
             }
             isOpen={openSections.terapie}
             onToggle={() => toggleSection('terapie')}
           >
-            <div className="pt-2">
-              {profile.terapie_in_corso && profile.terapie_in_corso.length > 0 ? (
-                <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
-                  {profile.terapie_in_corso.map((terapia: any, idx: number) => (
-                    <div key={idx} className="p-3 bg-slate-50/50 flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <div className="min-w-0">
-                        <span className="font-bold text-slate-800">
-                          {typeof terapia === 'string' ? terapia : terapia.farmaco}
-                        </span>
-                        {terapia.dosaggio && (
-                          <span className="ml-2 px-2 py-0.5 bg-slate-200 text-slate-700 rounded-md font-mono text-[11px]">
-                            {terapia.dosaggio}
-                          </span>
-                        )}
-                        {terapia.posologia && (
-                          <p className="text-slate-500 mt-0.5">{terapia.posologia}</p>
-                        )}
+            <div className="pt-2 space-y-3.5">
+              {/* Barra controlli: filtro + verifica manuale */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex bg-slate-100 p-1 rounded-xl text-[11px] font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setTherapyFilter('tutti')}
+                    className={`px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                      therapyFilter === 'tutti' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-500 hover:text-slate-700'
+                    }`}
+                  >
+                    Tutti ({activeTherapies.length + pastTherapies.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTherapyFilter('in_corso')}
+                    className={`px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                      therapyFilter === 'in_corso' ? 'bg-white text-emerald-700 shadow-2xs' : 'text-slate-500 hover:text-slate-700'
+                    }`}
+                  >
+                    In corso ({activeTherapies.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTherapyFilter('passati')}
+                    className={`px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                      therapyFilter === 'passati' ? 'bg-white text-slate-800 shadow-2xs' : 'text-slate-500 hover:text-slate-700'
+                    }`}
+                  >
+                    Passati ({pastTherapies.length})
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleReconcileTherapies}
+                  disabled={isReconcilingTherapies || documents.length === 0}
+                  className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 text-emerald-800 border border-emerald-200 rounded-xl text-[11px] font-bold inline-flex items-center space-x-1.5 transition cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isReconcilingTherapies ? 'animate-spin' : ''}`} />
+                  <span>{isReconcilingTherapies ? 'Verifica...' : 'Verifica terapie'}</span>
+                </button>
+              </div>
+
+              {activeTherapies.length === 0 && pastTherapies.length === 0 ? (
+                <p className="text-xs text-slate-400 italic py-2">Nessun farmaco registrato nei referti.</p>
+              ) : (
+                <div className="space-y-4">
+                  {/* SOTTOSEZIONE: FARMACI IN CORSO */}
+                  {(therapyFilter === 'tutti' || therapyFilter === 'in_corso') && (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-[11px] font-extrabold uppercase tracking-wider text-emerald-800 flex items-center space-x-1.5">
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                          <span>Farmaci in Corso ({activeTherapies.length})</span>
+                        </h3>
                       </div>
-                      {terapia.indicazione && (
-                        <span className="text-[11px] text-slate-500 bg-white px-2 py-0.5 rounded border border-slate-200">
-                          {terapia.indicazione}
-                        </span>
+
+                      {activeTherapies.length === 0 ? (
+                        <p className="text-xs text-slate-400 italic">Nessuna terapia attiva rilevata.</p>
+                      ) : (
+                        <div className="space-y-2">
+                          {activeTherapies.map((terapia, idx) => (
+                            <div
+                              key={idx}
+                              className="p-3 rounded-xl border border-emerald-200/80 bg-emerald-50/30 space-y-1.5 text-xs"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                  <span className="font-bold text-slate-900">{terapia.farmaco}</span>
+                                  {terapia.dosaggio && (
+                                    <span className="px-2 py-0.5 bg-white border border-emerald-200 text-emerald-900 rounded-md font-mono text-[11px] font-semibold">
+                                      {terapia.dosaggio}
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                                  <Clock className="w-3 h-3" />
+                                  <span>{terapia.durata}</span>
+                                </span>
+                              </div>
+
+                              {(terapia.posologia || terapia.indicazione) && (
+                                <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+                                  {terapia.posologia && <span className="text-slate-700">{terapia.posologia}</span>}
+                                  {terapia.indicazione && (
+                                    <span className="text-slate-600 bg-white px-2 py-0.5 rounded-md border border-slate-200">
+                                      {terapia.indicazione}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+
+                              {(terapia.motivo_stato || terapia.fonte_referto) && (
+                                <p className="text-[10px] text-slate-500 pt-0.5">
+                                  {terapia.motivo_stato}
+                                  {terapia.motivo_stato && terapia.fonte_referto ? ' • ' : ''}
+                                  {terapia.fonte_referto && <span>Fonte: {terapia.fonte_referto}</span>}
+                                </p>
+                              )}
+                            </div>
+                          ))}
+                        </div>
                       )}
                     </div>
-                  ))}
+                  )}
+
+                  {/* SOTTOSEZIONE: FARMACI PASSATI / CONCLUSI */}
+                  {(therapyFilter === 'tutti' || therapyFilter === 'passati') && (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-[11px] font-extrabold uppercase tracking-wider text-slate-600 flex items-center space-x-1.5">
+                          <History className="w-3.5 h-3.5 text-slate-500" />
+                          <span>Farmaci Passati / Conclusi ({pastTherapies.length})</span>
+                        </h3>
+                      </div>
+
+                      {pastTherapies.length === 0 ? (
+                        <p className="text-xs text-slate-400 italic">Nessuna terapia conclusa o sospesa rilevata.</p>
+                      ) : (
+                        <div className="space-y-2">
+                          {pastTherapies.map((terapia, idx) => (
+                            <div
+                              key={idx}
+                              className="p-3 rounded-xl border border-slate-200 bg-slate-50/80 space-y-1.5 text-xs"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                  <span className="font-bold text-slate-700">{terapia.farmaco}</span>
+                                  {terapia.dosaggio && (
+                                    <span className="px-2 py-0.5 bg-white border border-slate-200 text-slate-600 rounded-md font-mono text-[11px]">
+                                      {terapia.dosaggio}
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-200/80 text-slate-700">
+                                  <Clock className="w-3 h-3" />
+                                  <span>{terapia.durata}</span>
+                                </span>
+                              </div>
+
+                              {(terapia.posologia || terapia.indicazione) && (
+                                <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+                                  {terapia.posologia && <span className="text-slate-600">{terapia.posologia}</span>}
+                                  {terapia.indicazione && (
+                                    <span className="text-slate-500 bg-white px-2 py-0.5 rounded-md border border-slate-200">
+                                      {terapia.indicazione}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+
+                              {(terapia.motivo_stato || terapia.fonte_referto) && (
+                                <p className="text-[10px] text-slate-500 pt-0.5">
+                                  {terapia.motivo_stato}
+                                  {terapia.motivo_stato && terapia.fonte_referto ? ' • ' : ''}
+                                  {terapia.fonte_referto && <span>Fonte: {terapia.fonte_referto}</span>}
+                                </p>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
-              ) : (
-                <p className="text-xs text-slate-400 italic py-2">Nessun farmaco in corso registrato.</p>
               )}
             </div>
           </AccordionSection>
