@@ -70,9 +70,93 @@ Restituisci ESCLUSIVAMENTE un JSON valido con questa struttura:
 Regole:
 1. NON allucinare dati. Se un campo non è presente, usa null o array vuoto [].
 2. Leggi fedelmente dosaggi, nomi di farmaci, timbri e firme da tutte le immagini caricate.
-3. In "sintesi_dati_chiave" scrivi un riassunto dei dati chiave (tipo esame, esito principale riscontrato e raccomandazioni terapeutiche).
-4. Restituisci SOLO il JSON puro, senza \`\`\`json.
+3. Formatta sempre "data_documento" e "data_nascita" in formato numerico italiano GG/MM/AAAA (es. "26/10/2022", mai con il mese in lettere).
+4. In "sintesi_dati_chiave" scrivi un riassunto fedele dei dati chiave (tipo esame, esito principale riscontrato e raccomandazioni terapeutiche) senza aggiungere né modificare alcun dato.
+5. Restituisci SOLO il JSON puro, senza \`\`\`json.
 `;
+
+const MONTH_NAMES: Record<string, number> = {
+  gennaio: 0, gen: 0,
+  febbraio: 1, feb: 1,
+  marzo: 2, mar: 2,
+  aprile: 3, apr: 3,
+  maggio: 4, mag: 4,
+  giugno: 5, giu: 5,
+  luglio: 6, lug: 6,
+  agosto: 7, ago: 7,
+  settembre: 8, set: 8, sett: 8,
+  ottobre: 9, ott: 9,
+  novembre: 10, nov: 10,
+  dicembre: 11, dic: 11,
+  january: 0, jan: 0,
+  february: 1,
+  march: 2,
+  april: 3,
+  may: 4,
+  june: 5, jun: 5,
+  july: 6, jul: 6,
+  august: 7, aug: 7,
+  september: 8, sep: 8, sept: 8,
+  october: 9, oct: 9,
+  november: 10,
+  december: 11, dec: 11,
+};
+
+/**
+ * Converte date cliniche italiane o ISO in timestamp UTC per ordinamento cronologico affidabile.
+ * Supporta: "DD/MM/YYYY", "DD-MM-YYYY", "YYYY-MM-DD", "26 ottobre 2022", "26 ott. 2022", "ottobre 2022".
+ */
+export function parseItalianDate(dateStr?: string | null): number {
+  if (!dateStr) return 0;
+  const cleaned = dateStr.trim().toLowerCase().replace(/[°º]/g, '');
+
+  // 1. YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD
+  const isoMatch = cleaned.match(/\b(\d{4})[/.-](\d{1,2})[/.-](\d{1,2})\b/);
+  if (isoMatch) {
+    const year = parseInt(isoMatch[1], 10);
+    const month = parseInt(isoMatch[2], 10) - 1;
+    const day = parseInt(isoMatch[3], 10);
+    if (month >= 0 && month <= 11 && day >= 1 && day <= 31) {
+      return Date.UTC(year, month, day);
+    }
+  }
+
+  // 2. DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY (anche anno a 2 cifre)
+  const dmyMatch = cleaned.match(/\b(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})\b/);
+  if (dmyMatch) {
+    const day = parseInt(dmyMatch[1], 10);
+    const month = parseInt(dmyMatch[2], 10) - 1;
+    let year = parseInt(dmyMatch[3], 10);
+    if (year < 100) year += year > 50 ? 1900 : 2000;
+    if (month >= 0 && month <= 11 && day >= 1 && day <= 31) {
+      return Date.UTC(year, month, day);
+    }
+  }
+
+  // 3. Mese testuale italiano o inglese: "26 ottobre 2022", "26 ott. 2022", "26/ott/2022"
+  const textMatch = cleaned.match(/\b(\d{1,2})\s*[/.\-\s]\s*([a-z]+)\.?\s*[/.\-\s,]\s*(\d{2,4})\b/);
+  if (textMatch) {
+    const monthIdx = MONTH_NAMES[textMatch[2]];
+    if (monthIdx !== undefined) {
+      const day = parseInt(textMatch[1], 10);
+      let year = parseInt(textMatch[3], 10);
+      if (year < 100) year += year > 50 ? 1900 : 2000;
+      if (day >= 1 && day <= 31) {
+        return Date.UTC(year, monthIdx, day);
+      }
+    }
+  }
+
+  // 4. Solo Mese + Anno: "ottobre 2022"
+  const myMatch = cleaned.match(/\b([a-z]+)\.?\s+(\d{4})\b/);
+  if (myMatch && MONTH_NAMES[myMatch[1]] !== undefined) {
+    return Date.UTC(parseInt(myMatch[2], 10), MONTH_NAMES[myMatch[1]], 1);
+  }
+
+  // 5. Fallback standard
+  const parsed = Date.parse(dateStr);
+  return isNaN(parsed) ? 0 : parsed;
+}
 
 /**
  * Ottimizza e comprime l'immagine client-side (max 1600px, JPEG 80% qualità)

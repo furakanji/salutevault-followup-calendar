@@ -11,6 +11,7 @@ import {
   updateDocumentDetails,
   deleteDocument,
   uploadImagesToCloudStorage,
+  parseItalianDate,
   supabase 
 } from './services/cloudClinicalService';
 
@@ -67,28 +68,13 @@ export default function App() {
     loadDataFromCloud();
   }, []);
 
-  // Helper per convertire date "DD/MM/YYYY" o "YYYY-MM-DD" in timestamp per ordinamento
-  const parseItalianDate = (dateStr?: string) => {
-    if (!dateStr) return 0;
-    const parts = dateStr.trim().split(/[/.-]/);
-    if (parts.length === 3) {
-      if (parts[0].length === 4) {
-        // YYYY-MM-DD
-        return new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, parseInt(parts[2])).getTime();
-      } else {
-        // DD/MM/YYYY
-        return new Date(parseInt(parts[2]), parseInt(parts[1]) - 1, parseInt(parts[0])).getTime();
-      }
-    }
-    const t = Date.parse(dateStr);
-    return isNaN(t) ? 0 : t;
-  };
-
-  // Documenti ordinati cronologicamente (dal più recente al più vecchio o viceversa)
+  // Documenti ordinati cronologicamente per data effettiva dell'esame (dal più recente al più datato)
   const chronologicalDocs = [...documents].sort((a, b) => {
-    const timeA = parseItalianDate(a.detected_date) || new Date(a.created_at).getTime();
-    const timeB = parseItalianDate(b.detected_date) || new Date(b.created_at).getTime();
-    return timeB - timeA; // dal più recente al più datato
+    const timeA = parseItalianDate(a.detected_date) || parseItalianDate(a.extracted_data?.documento?.data_documento) || 0;
+    const timeB = parseItalianDate(b.detected_date) || parseItalianDate(b.extracted_data?.documento?.data_documento) || 0;
+    if (timeB !== timeA) return timeB - timeA;
+    // A parità di data esame (o senza data), ordina per data di caricamento
+    return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
   });
 
   // Gestione aggiunta foto al buffer
