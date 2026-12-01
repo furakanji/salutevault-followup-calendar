@@ -501,6 +501,17 @@ export interface PhysicianSignOff {
   data_validazione: string;
 }
 
+export interface ShareAccessConfig {
+  enabled: boolean;
+  pin: string;
+  updated_at?: string;
+}
+
+export const DEFAULT_SHARE_CONFIG: ShareAccessConfig = {
+  enabled: true,
+  pin: '1977'
+};
+
 export interface VerifiedPatientSummary {
   version: 'ps_v1';
   generated_at: string;
@@ -517,6 +528,7 @@ export interface VerifiedPatientSummary {
     note_audit_clinico: string;
   };
   physician_signoff?: PhysicianSignOff | null;
+  share_config?: ShareAccessConfig;
 }
 
 export function countWords(text: string): number {
@@ -527,7 +539,7 @@ export function parseStoredPatientSummary(rawSummary?: string | null): VerifiedP
   if (!rawSummary || !rawSummary.trim().startsWith('{')) return null;
   try {
     const parsed = JSON.parse(rawSummary);
-    if (parsed && parsed.version === 'ps_v1' && typeof parsed.summary_text === 'string') {
+    if (parsed && parsed.version === 'ps_v1' && typeof parsed.summary_text === 'string' && parsed.summary_text.trim().length > 0) {
       return parsed as VerifiedPatientSummary;
     }
     return null;
@@ -536,11 +548,84 @@ export function parseStoredPatientSummary(rawSummary?: string | null): VerifiedP
   }
 }
 
+export function parseStoredShareConfig(rawSummary?: string | null): ShareAccessConfig {
+  if (!rawSummary || !rawSummary.trim().startsWith('{')) {
+    return { ...DEFAULT_SHARE_CONFIG };
+  }
+  try {
+    const parsed = JSON.parse(rawSummary);
+    if (parsed?.share_config && typeof parsed.share_config.pin === 'string') {
+      return {
+        enabled: parsed.share_config.enabled !== false,
+        pin: parsed.share_config.pin.trim() || DEFAULT_SHARE_CONFIG.pin,
+        updated_at: parsed.share_config.updated_at
+      };
+    }
+    return { ...DEFAULT_SHARE_CONFIG };
+  } catch {
+    return { ...DEFAULT_SHARE_CONFIG };
+  }
+}
+
 export async function savePatientSummaryToSupabase(profileId: string, summary: VerifiedPatientSummary) {
+  // Preserva eventuale configurazione di condivisione esistente sul profilo
+  const { data: currentRow } = await supabase
+    .from('patient_profiles')
+    .select('raw_summary')
+    .eq('id', profileId)
+    .single();
+
+  const existingShare = summary.share_config || parseStoredShareConfig(currentRow?.raw_summary);
+  const payload: VerifiedPatientSummary = {
+    ...summary,
+    share_config: existingShare
+  };
+
   const { data, error } = await supabase
     .from('patient_profiles')
     .update({
-      raw_summary: JSON.stringify(summary),
+      raw_summary: JSON.stringify(payload),
+      updated_at: new Date().toISOString()
+    })
+    .eq('id', profileId)
+    .select()
+    .single();
+
+  if (error) throw error;
+  return data;
+}
+
+export async function saveShareConfigToSupabase(profileId: string, config: ShareAccessConfig) {
+  const { data: currentRow } = await supabase
+    .from('patient_profiles')
+    .select('raw_summary')
+    .eq('id', profileId)
+    .single();
+
+  let basePayload: any = {};
+  if (currentRow?.raw_summary && currentRow.raw_summary.trim().startsWith('{')) {
+    try {
+      basePayload = JSON.parse(currentRow.raw_summary);
+    } catch {
+      basePayload = {};
+    }
+  }
+
+  const nextPayload = {
+    version: 'ps_v1',
+    summary_text: '',
+    ...basePayload,
+    share_config: {
+      enabled: config.enabled,
+      pin: (config.pin || DEFAULT_SHARE_CONFIG.pin).trim(),
+      updated_at: new Date().toISOString()
+    }
+  };
+
+  const { data, error } = await supabase
+    .from('patient_profiles')
+    .update({
+      raw_summary: JSON.stringify(nextPayload),
       updated_at: new Date().toISOString()
     })
     .eq('id', profileId)

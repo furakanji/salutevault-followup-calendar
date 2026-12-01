@@ -4,7 +4,8 @@ import {
   Pill, AlertCircle, RefreshCw, Sparkles, Building2, Stethoscope,
   Trash2, ShieldAlert, Camera, Edit3, Save, X, ExternalLink, Calendar,
   ChevronRight, ArrowLeft, Plus, Check, Clock, Microscope, ClipboardList,
-  ShieldCheck, Copy, Printer, ChevronDown, ChevronUp, UserCheck, Upload, Search, History
+  ShieldCheck, Copy, Printer, ChevronDown, ChevronUp, UserCheck, Upload, Search, History,
+  Share2, Lock, Eye, EyeOff, Link2
 } from 'lucide-react';
 import {
   extractWithGeminiVision,
@@ -14,10 +15,14 @@ import {
   uploadImagesToCloudStorage,
   parseItalianDate,
   parseStoredPatientSummary,
+  parseStoredShareConfig,
   generateAndAuditPatientSummary,
   savePatientSummaryToSupabase,
+  saveShareConfigToSupabase,
   reconcileTherapiesFromDocuments,
   splitTherapiesByStatus,
+  DEFAULT_SHARE_CONFIG,
+  ShareAccessConfig,
   VerifiedPatientSummary,
   supabase
 } from './services/cloudClinicalService';
@@ -104,13 +109,44 @@ function AccordionSection({
   );
 }
 
+function detectReadOnlyMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  const params = new URLSearchParams(window.location.search);
+  return (
+    params.get('consultazione') === '1' ||
+    params.get('view') === 'consultazione' ||
+    params.get('view') === 'readonly' ||
+    window.location.hash.includes('consultazione')
+  );
+}
+
 export default function App() {
+  const isReadOnlyMode = detectReadOnlyMode();
+  const shareUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}${window.location.pathname}?consultazione=1`
+      : '?consultazione=1';
+
   const [profile, setProfile] = useState<any>(null);
   const [documents, setDocuments] = useState<any[]>([]);
   const [isProcessing, setIsProcessing] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+
+  // Stato accesso condiviso in sola lettura (URL dedicato + PIN)
+  const [shareConfig, setShareConfig] = useState<ShareAccessConfig>(DEFAULT_SHARE_CONFIG);
+  const [isCheckingAccess, setIsCheckingAccess] = useState<boolean>(isReadOnlyMode);
+  const [isPinUnlocked, setIsPinUnlocked] = useState<boolean>(!isReadOnlyMode);
+  const [pinInput, setPinInput] = useState<string>('');
+  const [pinError, setPinError] = useState<string | null>(null);
+
+  // Modale gestione condivisione (solo modalità proprietario)
+  const [showShareModal, setShowShareModal] = useState(false);
+  const [editSharePin, setEditSharePin] = useState(DEFAULT_SHARE_CONFIG.pin);
+  const [showPinText, setShowPinText] = useState(false);
+  const [isSavingShare, setIsSavingShare] = useState(false);
+  const [copiedShareLink, setCopiedShareLink] = useState(false);
 
   // Stato accordion sezioni espandibili (Mobile-first: Cartella + Summary aperti, tutto il resto espandibile al tap)
   const [openSections, setOpenSections] = useState<Record<SectionKey, boolean>>({
@@ -188,6 +224,9 @@ export default function App() {
         .limit(1);
 
       if (pData && pData.length > 0) {
+        const cfg = parseStoredShareConfig(pData[0].raw_summary);
+        setShareConfig(cfg);
+        setEditSharePin(cfg.pin);
         setProfile(pData[0]);
         setPatientSummary(parseStoredPatientSummary(pData[0].raw_summary));
       } else {
@@ -202,7 +241,7 @@ export default function App() {
 
       if (dData) {
         setDocuments(dData);
-        if (dData.length === 0) {
+        if (dData.length === 0 && !isReadOnlyMode) {
           setOpenSections((prev) => ({ ...prev, upload: true }));
         }
       }
@@ -211,9 +250,133 @@ export default function App() {
     }
   };
 
+  // Verifica accesso in modalità sola lettura prima di caricare i documenti clinici
+  const checkReadOnlyAccess = async () => {
+    setIsCheckingAccess(true);
+    try {
+      const { data: pData } = await supabase
+        .from('patient_profiles')
+        .select('id, raw_summary')
+        .order('updated_at', { ascending: false })
+        .limit(1);
+
+      const cfg = pData && pData.length > 0
+        ? parseStoredShareConfig(pData[0].raw_summary)
+        : DEFAULT_SHARE_CONFIG;
+      setShareConfig(cfg);
+
+      if (cfg.enabled) {
+        const savedSessionPin = sessionStorage.getItem('sv_readonly_pin_ok');
+        if (savedSessionPin && savedSessionPin === cfg.pin) {
+          setIsPinUnlocked(true);
+          await loadDataFromCloud();
+        } else {
+          setIsPinUnlocked(false);
+        }
+      } else {
+        setIsPinUnlocked(false);
+      }
+    } catch (err) {
+      console.error('Errore verifica accesso condiviso:', err);
+    } finally {
+      setIsCheckingAccess(false);
+    }
+  };
+
   useEffect(() => {
-    loadDataFromCloud();
+    if (isReadOnlyMode) {
+      checkReadOnlyAccess();
+    } else {
+      loadDataFromCloud();
+    }
   }, []);
+
+  // Sblocca modalità consultazione con PIN
+  const handleUnlockReadOnly = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPinError(null);
+    const entered = pinInput.trim();
+    if (!entered) {
+      setPinError('Inserisci il codice di accesso.');
+      return;
+    }
+    if (entered === shareConfig.pin) {
+      sessionStorage.setItem('sv_readonly_pin_ok', shareConfig.pin);
+      setIsPinUnlocked(true);
+      setPinInput('');
+      await loadDataFromCloud();
+    } else {
+      setPinError('Codice di accesso non valido. Riprova.');
+    }
+  };
+
+  // Blocca nuovamente la sessione di consultazione
+  const handleLockReadOnly = () => {
+    sessionStorage.removeItem('sv_readonly_pin_ok');
+    setIsPinUnlocked(false);
+    setSelectedDoc(null);
+    setProfile(null);
+    setDocuments([]);
+    setPatientSummary(null);
+  };
+
+  // Salva impostazioni condivisione (attiva/disattiva o nuovo PIN)
+  const handleSaveShareSettings = async (nextEnabled: boolean, nextPin: string) => {
+    if (!profile) return;
+    const cleanedPin = nextPin.trim();
+    if (cleanedPin.length < 4) {
+      alert('Il codice di accesso deve contenere almeno 4 caratteri.');
+      return;
+    }
+    setIsSavingShare(true);
+    try {
+      const updatedConfig: ShareAccessConfig = {
+        enabled: nextEnabled,
+        pin: cleanedPin,
+        updated_at: new Date().toISOString()
+      };
+      const updatedProfile = await saveShareConfigToSupabase(profile.id, updatedConfig);
+      setProfile(updatedProfile);
+      setShareConfig(updatedConfig);
+      setEditSharePin(updatedConfig.pin);
+      setSuccessMessage(
+        updatedConfig.enabled
+          ? `Accesso in sola lettura attivo (codice aggiornato).`
+          : `Accesso in sola lettura disattivato.`
+      );
+    } catch (err: any) {
+      alert('Errore nel salvataggio delle impostazioni di condivisione: ' + err.message);
+    } finally {
+      setIsSavingShare(false);
+    }
+  };
+
+  const handleCopyShareLink = async () => {
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setCopiedShareLink(true);
+      setTimeout(() => setCopiedShareLink(false), 2500);
+    } catch {
+      alert('Copia manualmente il link: ' + shareUrl);
+    }
+  };
+
+  const handleNativeShare = async () => {
+    if (navigator.share) {
+      try {
+        await navigator.share({
+          title: `Cartella Clinica - ${profile?.nome_completo || 'SaluteVault'}`,
+          text: `Link di consultazione clinica in sola lettura (richiede codice di accesso):`,
+          url: shareUrl
+        });
+        return;
+      } catch {
+        // Utente ha annullato la condivisione nativa
+        return;
+      }
+    }
+    handleCopyShareLink();
+  };
 
   // Genera e verifica la Patient Summary (max 1000 parole) + Audit di coerenza diagnostica
   const handleGeneratePatientSummary = async () => {
@@ -574,55 +737,167 @@ export default function App() {
     }
   };
 
+  // SCHERMATA DI ACCESSO PROTETTO PER URL DEDICATO IN SOLA LETTURA (?consultazione=1)
+  if (isReadOnlyMode && (isCheckingAccess || !shareConfig.enabled || !isPinUnlocked)) {
+    return (
+      <div className="min-h-screen bg-slate-100 flex items-center justify-center p-4">
+        <div className="bg-white w-full max-w-sm rounded-2xl border border-slate-200 shadow-lg p-6 space-y-5">
+          <div className="flex flex-col items-center text-center">
+            <div className="w-12 h-12 rounded-2xl bg-blue-700 text-white flex items-center justify-center shadow-sm mb-3">
+              <Lock className="w-6 h-6" />
+            </div>
+            <h1 className="text-lg font-bold text-slate-900">SaluteVault • Consultazione</h1>
+            <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+              Accesso riservato alla cartella clinica digitale in modalità sola lettura.
+            </p>
+          </div>
+
+          {isCheckingAccess ? (
+            <div className="py-6 text-center">
+              <RefreshCw className="w-6 h-6 text-blue-600 animate-spin mx-auto mb-2" />
+              <p className="text-xs text-slate-500">Verifica accesso in corso...</p>
+            </div>
+          ) : !shareConfig.enabled ? (
+            <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-center space-y-1.5">
+              <AlertTriangle className="w-6 h-6 text-amber-600 mx-auto" />
+              <p className="text-xs font-bold text-amber-900">Consultazione Online Disattivata</p>
+              <p className="text-[11px] text-amber-800 leading-relaxed">
+                Il proprietario ha temporaneamente disattivato l'accesso condiviso a questa cartella clinica.
+              </p>
+            </div>
+          ) : (
+            <form onSubmit={handleUnlockReadOnly} className="space-y-3.5">
+              <div>
+                <label className="text-[11px] font-bold text-slate-600 uppercase tracking-wider block mb-1.5">
+                  Codice di Accesso
+                </label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  autoFocus
+                  value={pinInput}
+                  onChange={(e) => {
+                    setPinInput(e.target.value);
+                    if (pinError) setPinError(null);
+                  }}
+                  placeholder="Inserisci il codice..."
+                  className="w-full px-4 py-3 text-center tracking-[0.35em] font-mono text-lg bg-slate-50 border border-slate-300 rounded-xl focus:outline-none focus:border-blue-600 focus:bg-white"
+                />
+              </div>
+
+              {pinError && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs flex items-center space-x-2">
+                  <AlertTriangle className="w-4 h-4 flex-shrink-0" />
+                  <span>{pinError}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                className="w-full py-3 bg-blue-700 hover:bg-blue-800 active:bg-blue-900 text-white rounded-xl text-sm font-bold transition cursor-pointer shadow-xs"
+              >
+                Accedi alla Cartella
+              </button>
+
+              <p className="text-[11px] text-slate-400 text-center">
+                Modalità di sola consultazione • Nessuna modifica consentita
+              </p>
+            </form>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-slate-100/80 text-slate-900 pb-12">
-      {/* Input nascosti per fotocamera e galleria */}
-      <input
-        ref={cameraInputRef}
-        type="file"
-        accept="image/*"
-        capture="environment"
-        className="hidden"
-        onChange={handleAddPhotos}
-        disabled={isProcessing}
-      />
-      <input
-        ref={galleryInputRef}
-        type="file"
-        accept="image/*,application/pdf"
-        multiple
-        className="hidden"
-        onChange={handleAddPhotos}
-        disabled={isProcessing}
-      />
+      {/* Input nascosti per fotocamera e galleria (solo modalità proprietario) */}
+      {!isReadOnlyMode && (
+        <>
+          <input
+            ref={cameraInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            className="hidden"
+            onChange={handleAddPhotos}
+            disabled={isProcessing}
+          />
+          <input
+            ref={galleryInputRef}
+            type="file"
+            accept="image/*,application/pdf"
+            multiple
+            className="hidden"
+            onChange={handleAddPhotos}
+            disabled={isProcessing}
+          />
+        </>
+      )}
 
       {/* Header compatto mobile-first */}
       <header className="bg-white/95 backdrop-blur border-b border-slate-200 sticky top-0 z-30">
-        <div className="max-w-3xl mx-auto px-3.5 sm:px-5 h-14 flex items-center justify-between">
+        <div className="max-w-3xl mx-auto px-3.5 sm:px-5 h-14 flex items-center justify-between gap-2">
           <div className="flex items-center space-x-2.5 min-w-0">
             <div className="w-9 h-9 rounded-xl bg-blue-700 flex items-center justify-center text-white shadow-xs flex-shrink-0">
               <Stethoscope className="w-5 h-5" />
             </div>
             <div className="min-w-0">
               <h1 className="font-bold text-base text-slate-900 leading-tight truncate">SaluteVault</h1>
-              <p className="text-[11px] text-slate-500 font-medium truncate">Cartella Clinica Digitale</p>
+              <p className="text-[11px] text-slate-500 font-medium truncate">
+                {isReadOnlyMode ? 'Consultazione Sola Lettura' : 'Cartella Clinica Digitale'}
+              </p>
             </div>
           </div>
 
           <div className="flex items-center space-x-1.5 flex-shrink-0">
-            <span className="inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-              <span className="w-1.5 h-1.5 rounded-full mr-1.5 bg-emerald-500"></span>
-              Cloud
-            </span>
+            {isReadOnlyMode ? (
+              <>
+                <span className="inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-semibold bg-blue-50 text-blue-700 border border-blue-200">
+                  <Lock className="w-3 h-3 mr-1" />
+                  Sola Lettura
+                </span>
+                <button
+                  type="button"
+                  onClick={handleLockReadOnly}
+                  title="Blocca ed esci"
+                  className="px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition cursor-pointer"
+                >
+                  Esci
+                </button>
+              </>
+            ) : (
+              <>
+                {profile && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditSharePin(shareConfig.pin);
+                      setShowShareModal(true);
+                    }}
+                    className="inline-flex items-center px-2.5 py-1.5 rounded-xl text-[11px] font-bold bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 transition cursor-pointer"
+                  >
+                    <Share2 className="w-3.5 h-3.5 mr-1" />
+                    <span>Condividi</span>
+                  </button>
+                )}
 
-            <button
-              type="button"
-              onClick={handleReset}
-              title="Azzera dati e ricomincia"
-              className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition cursor-pointer"
-            >
-              <Trash2 className="w-4 h-4" />
-            </button>
+                <span className="hidden sm:inline-flex items-center px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                  <span className="w-1.5 h-1.5 rounded-full mr-1.5 bg-emerald-500"></span>
+                  Cloud
+                </span>
+
+                <button
+                  type="button"
+                  onClick={handleReset}
+                  title="Azzera dati e ricomincia"
+                  className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </>
+            )}
           </div>
         </div>
       </header>
@@ -717,43 +992,47 @@ export default function App() {
           >
             <div className="space-y-3.5 pt-2">
               {/* Pulsanti azione mobile-friendly */}
-              <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={handleGeneratePatientSummary}
-                  disabled={isGeneratingSummary || documents.length === 0}
-                  className="col-span-2 sm:col-span-1 px-3.5 py-2.5 sm:py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center justify-center space-x-1.5 transition cursor-pointer shadow-xs"
-                >
-                  {isGeneratingSummary ? (
-                    <RefreshCw className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <Sparkles className="w-4 h-4" />
+              {(!isReadOnlyMode || patientSummary) && (
+                <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-2">
+                  {!isReadOnlyMode && (
+                    <button
+                      type="button"
+                      onClick={handleGeneratePatientSummary}
+                      disabled={isGeneratingSummary || documents.length === 0}
+                      className="col-span-2 sm:col-span-1 px-3.5 py-2.5 sm:py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center justify-center space-x-1.5 transition cursor-pointer shadow-xs"
+                    >
+                      {isGeneratingSummary ? (
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-4 h-4" />
+                      )}
+                      <span>{patientSummary ? 'Rigenera & Verifica' : 'Genera & Verifica Summary'}</span>
+                    </button>
                   )}
-                  <span>{patientSummary ? 'Rigenera & Verifica' : 'Genera & Verifica Summary'}</span>
-                </button>
 
-                {patientSummary && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={handleCopySummary}
-                      className="px-3 py-2.5 sm:py-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition cursor-pointer"
-                    >
-                      {copiedSummary ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4 text-slate-500" />}
-                      <span>{copiedSummary ? 'Copiata!' : 'Copia testo'}</span>
-                    </button>
+                  {patientSummary && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleCopySummary}
+                        className="px-3 py-2.5 sm:py-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition cursor-pointer"
+                      >
+                        {copiedSummary ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4 text-slate-500" />}
+                        <span>{copiedSummary ? 'Copiata!' : 'Copia testo'}</span>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={handlePrintSummary}
-                      className="px-3 py-2.5 sm:py-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition cursor-pointer"
-                    >
-                      <Printer className="w-4 h-4 text-slate-500" />
-                      <span>Stampa / PDF</span>
-                    </button>
-                  </>
-                )}
-              </div>
+                      <button
+                        type="button"
+                        onClick={handlePrintSummary}
+                        className="px-3 py-2.5 sm:py-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 rounded-xl text-xs font-semibold flex items-center justify-center space-x-1.5 transition cursor-pointer"
+                      >
+                        <Printer className="w-4 h-4 text-slate-500" />
+                        <span>Stampa / PDF</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
 
               {/* Generazione in corso */}
               {isGeneratingSummary && (
@@ -773,8 +1052,8 @@ export default function App() {
                 </div>
               )}
 
-              {/* Avviso nuovi referti */}
-              {patientSummary && !isGeneratingSummary && patientSummary.source_doc_count !== documents.length && (
+              {/* Avviso nuovi referti (solo modalità proprietario) */}
+              {!isReadOnlyMode && patientSummary && !isGeneratingSummary && patientSummary.source_doc_count !== documents.length && (
                 <div className="p-3 bg-amber-50 border border-amber-200 text-amber-900 rounded-xl text-xs flex flex-wrap items-center justify-between gap-2">
                   <span>
                     <strong>Aggiornamento disponibile:</strong> sintesi su {patientSummary.source_doc_count} referti, archivio attuale {documents.length}.
@@ -938,6 +1217,7 @@ export default function App() {
                               Validata da Dott. {patientSummary.physician_signoff.medico_nome} ({patientSummary.physician_signoff.specialita})
                             </span>
                           </p>
+                        {!isReadOnlyMode && (
                           <button
                             type="button"
                             onClick={() => {
@@ -951,6 +1231,7 @@ export default function App() {
                           >
                             Modifica
                           </button>
+                        )}
                         </div>
                         <p className="text-[11px] text-emerald-800">
                           {patientSummary.physician_signoff.struttura ? `${patientSummary.physician_signoff.struttura} • ` : ''}
@@ -973,17 +1254,19 @@ export default function App() {
                             L'audit automatico verifica la fedeltà ai referti originali senza invenzioni; la validazione clinica finale spetta a un medico abilitato.
                           </p>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => setShowSignOffForm(!showSignOffForm)}
-                          className="w-full sm:w-auto px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition cursor-pointer"
-                        >
-                          {showSignOffForm ? 'Chiudi modulo' : 'Registra Validazione Medico'}
-                        </button>
+                        {!isReadOnlyMode && (
+                          <button
+                            type="button"
+                            onClick={() => setShowSignOffForm(!showSignOffForm)}
+                            className="w-full sm:w-auto px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition cursor-pointer"
+                          >
+                            {showSignOffForm ? 'Chiudi modulo' : 'Registra Validazione Medico'}
+                          </button>
+                        )}
                       </div>
                     )}
 
-                    {showSignOffForm && (
+                    {!isReadOnlyMode && showSignOffForm && (
                       <div className="mt-3 pt-3 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                         <input
                           type="text"
@@ -1037,7 +1320,13 @@ export default function App() {
               ) : (
                 !isGeneratingSummary && (
                   <p className="text-xs text-slate-500 text-center py-2">
-                    Tocca <strong>Genera & Verifica Summary</strong> per creare la sintesi clinica (max 1000 parole) verificata sui tuoi referti.
+                    {isReadOnlyMode
+                      ? 'Nessuna Patient Summary ancora generata.'
+                      : (
+                        <>
+                          Tocca <strong>Genera & Verifica Summary</strong> per creare la sintesi clinica (max 1000 parole) verificata sui tuoi referti.
+                        </>
+                      )}
                   </p>
                 )
               )}
@@ -1045,7 +1334,8 @@ export default function App() {
           </AccordionSection>
         )}
 
-        {/* 3. AGGIUNGI NUOVO REFERTO (ESPANDIBILE: AL TAP APRE SCATTO FOTO E UPLOAD) */}
+        {/* 3. AGGIUNGI NUOVO REFERTO (SOLO MODALITÀ PROPRIETARIO) */}
+        {!isReadOnlyMode && (
         <AccordionSection
           title="Aggiungi Nuovo Referto"
           subtitle={
@@ -1177,9 +1467,10 @@ export default function App() {
             )}
           </div>
         </AccordionSection>
+        )}
 
         {/* Notifiche globali (esito caricamento/modifica/eliminazione) */}
-        {errorMessage && (
+        {!isReadOnlyMode && errorMessage && (
           <div className="p-3.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-2xl text-xs flex items-start justify-between gap-2">
             <div className="flex items-start space-x-2">
               <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
@@ -1191,7 +1482,7 @@ export default function App() {
           </div>
         )}
 
-        {successMessage && (
+        {!isReadOnlyMode && successMessage && (
           <div className="p-3.5 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-2xl text-xs flex items-start justify-between gap-2">
             <div className="flex items-start space-x-2">
               <CheckCircle2 className="w-4 h-4 flex-shrink-0 mt-0.5 text-emerald-600" />
@@ -1220,7 +1511,11 @@ export default function App() {
         {/* 4. I TUOI REFERTI CLINICI (ESPANDIBILE + RICERCA RAPIDA) */}
         <AccordionSection
           title="I Tuoi Referti Clinici"
-          subtitle="Apri le foto originali, i dettagli o modifica i dati estratti"
+          subtitle={
+            isReadOnlyMode
+              ? 'Apri le foto originali e i dettagli clinici dei referti'
+              : 'Apri le foto originali, i dettagli o modifica i dati estratti'
+          }
           icon={
             <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
               <FileText className="w-5 h-5" />
@@ -1448,7 +1743,11 @@ export default function App() {
         {profile && (
           <AccordionSection
             title="Terapie Farmacologiche"
-            subtitle="Aggiornata automaticamente a ogni nuovo referto (in corso vs passati)"
+            subtitle={
+              isReadOnlyMode
+                ? 'Farmaci in corso e passati con durata dai referti'
+                : 'Aggiornata automaticamente a ogni nuovo referto (in corso vs passati)'
+            }
             icon={
               <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
                 <Pill className="w-5 h-5" />
@@ -1502,15 +1801,17 @@ export default function App() {
                   </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handleReconcileTherapies}
-                  disabled={isReconcilingTherapies || documents.length === 0}
-                  className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 text-emerald-800 border border-emerald-200 rounded-xl text-[11px] font-bold inline-flex items-center space-x-1.5 transition cursor-pointer"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isReconcilingTherapies ? 'animate-spin' : ''}`} />
-                  <span>{isReconcilingTherapies ? 'Verifica...' : 'Verifica terapie'}</span>
-                </button>
+                {!isReadOnlyMode && (
+                  <button
+                    type="button"
+                    onClick={handleReconcileTherapies}
+                    disabled={isReconcilingTherapies || documents.length === 0}
+                    className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 text-emerald-800 border border-emerald-200 rounded-xl text-[11px] font-bold inline-flex items-center space-x-1.5 transition cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isReconcilingTherapies ? 'animate-spin' : ''}`} />
+                    <span>{isReconcilingTherapies ? 'Verifica...' : 'Verifica terapie'}</span>
+                  </button>
+                )}
               </div>
 
               {activeTherapies.length === 0 && pastTherapies.length === 0 ? (
@@ -1784,34 +2085,38 @@ export default function App() {
               </div>
 
               <div className="flex items-center space-x-1.5 flex-shrink-0">
-                {!isEditing ? (
-                  <button
-                    type="button"
-                    onClick={() => setIsEditing(true)}
-                    className="inline-flex items-center px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-blue-50 text-blue-700 hover:bg-blue-100 transition cursor-pointer"
-                  >
-                    <Edit3 className="w-3.5 h-3.5 sm:mr-1" />
-                    <span className="hidden sm:inline">Modifica</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setIsEditing(false)}
-                    className="inline-flex items-center px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-200 transition cursor-pointer"
-                  >
-                    <ArrowLeft className="w-3.5 h-3.5 mr-1" />
-                    <span>Annulla</span>
-                  </button>
-                )}
+                {!isReadOnlyMode && (
+                  <>
+                    {!isEditing ? (
+                      <button
+                        type="button"
+                        onClick={() => setIsEditing(true)}
+                        className="inline-flex items-center px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-blue-50 text-blue-700 hover:bg-blue-100 transition cursor-pointer"
+                      >
+                        <Edit3 className="w-3.5 h-3.5 sm:mr-1" />
+                        <span className="hidden sm:inline">Modifica</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setIsEditing(false)}
+                        className="inline-flex items-center px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-200 transition cursor-pointer"
+                      >
+                        <ArrowLeft className="w-3.5 h-3.5 mr-1" />
+                        <span>Annulla</span>
+                      </button>
+                    )}
 
-                <button
-                  type="button"
-                  onClick={() => handleDeleteSingleDoc(selectedDoc.id)}
-                  title="Elimina questo referto"
-                  className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition cursor-pointer"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteSingleDoc(selectedDoc.id)}
+                      title="Elimina questo referto"
+                      className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </>
+                )}
 
                 <button
                   type="button"
@@ -2037,6 +2342,145 @@ export default function App() {
                   )}
                 </div>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODALE CONDIVISIONE VERSIONE SOLA LETTURA (SOLO MODALITÀ PROPRIETARIO) */}
+      {!isReadOnlyMode && showShareModal && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 z-50">
+          <div className="bg-white rounded-t-2xl sm:rounded-2xl max-w-md w-full overflow-hidden shadow-2xl">
+            <div className="p-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+              <div className="flex items-center space-x-2">
+                <div className="w-8 h-8 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center">
+                  <Share2 className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm">Condividi in Sola Lettura</h3>
+                  <p className="text-[11px] text-slate-500">URL dedicato sincronizzato e protetto da codice</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowShareModal(false)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 space-y-4">
+              {/* Toggle Attiva / Disattiva */}
+              <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-xs font-bold text-slate-800">
+                    Accesso Online {shareConfig.enabled ? 'Attivo' : 'Disattivato'}
+                  </p>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    {shareConfig.enabled
+                      ? 'Chi ha link e codice può consultare la cartella in sola lettura.'
+                      : 'Nessuno può accedere al link condiviso finché non lo riattivi.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isSavingShare}
+                  onClick={() => handleSaveShareSettings(!shareConfig.enabled, editSharePin)}
+                  className={`relative inline-flex h-6 w-11 flex-shrink-0 items-center rounded-full transition cursor-pointer ${
+                    shareConfig.enabled ? 'bg-emerald-600' : 'bg-slate-300'
+                  }`}
+                  aria-label="Attiva o disattiva condivisione"
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
+                      shareConfig.enabled ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* URL Dedicato */}
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-bold text-slate-600 uppercase tracking-wider flex items-center space-x-1">
+                  <Link2 className="w-3.5 h-3.5 text-blue-600" />
+                  <span>Link Dedicato di Consultazione</span>
+                </label>
+                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-[11px] font-mono text-slate-700 break-all select-all">
+                  {shareUrl}
+                </div>
+                <div className="grid grid-cols-3 gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleCopyShareLink}
+                    className="py-2 px-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold flex items-center justify-center space-x-1 transition cursor-pointer"
+                  >
+                    {copiedShareLink ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedShareLink ? 'Copiato' : 'Copia'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleNativeShare}
+                    className="py-2 px-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-semibold flex items-center justify-center space-x-1 transition cursor-pointer"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                    <span>Invia</span>
+                  </button>
+                  <a
+                    href={shareUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="py-2 px-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-semibold flex items-center justify-center space-x-1 transition"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Apri</span>
+                  </a>
+                </div>
+              </div>
+
+              {/* Codice di Accesso PIN */}
+              <div className="space-y-1.5 pt-1 border-t border-slate-100">
+                <label className="text-[11px] font-bold text-slate-600 uppercase tracking-wider flex items-center space-x-1">
+                  <Lock className="w-3.5 h-3.5 text-blue-600" />
+                  <span>Codice di Accesso (PIN)</span>
+                </label>
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <input
+                      type={showPinText ? 'text' : 'password'}
+                      inputMode="numeric"
+                      value={editSharePin}
+                      onChange={(e) => setEditSharePin(e.target.value)}
+                      placeholder="Es. 1977"
+                      className="w-full pl-3.5 pr-10 py-2.5 bg-white border border-slate-300 rounded-xl font-mono text-base sm:text-sm tracking-widest"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPinText(!showPinText)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                      title={showPinText ? 'Nascondi codice' : 'Mostra codice'}
+                    >
+                      {showPinText ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isSavingShare || editSharePin.trim().length < 4 || editSharePin.trim() === shareConfig.pin}
+                    onClick={() => handleSaveShareSettings(shareConfig.enabled, editSharePin)}
+                    className="px-3.5 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white rounded-xl text-xs font-bold transition cursor-pointer whitespace-nowrap"
+                  >
+                    {isSavingShare ? 'Salvo...' : 'Salva PIN'}
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Cambiando il codice, eventuali sessioni aperte con il vecchio PIN verranno bloccate automaticamente.
+                </p>
+              </div>
+
+              {/* Riepilogo permessi */}
+              <div className="p-3 bg-blue-50/70 border border-blue-100 rounded-xl text-[11px] text-blue-900 leading-relaxed">
+                <strong>Sola lettura pura (100%):</strong> la pagina condivisa mostra Cartella Medica, Patient Summary, Referti con foto originali, Esami e Terapie (In corso/Passati), ma nasconde ogni funzione di aggiunta, modifica, rigenerazione o eliminazione.
+              </div>
             </div>
           </div>
         </div>
