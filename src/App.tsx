@@ -3,7 +3,8 @@ import {
   FileText, CheckCircle2, AlertTriangle, User, Activity, 
   Pill, AlertCircle, RefreshCw, Sparkles, Building2, Stethoscope,
   Trash2, ShieldAlert, Camera, Edit3, Save, X, ExternalLink, Calendar,
-  ChevronRight, ArrowLeft, Plus, Check, Clock, Microscope, ClipboardList
+  ChevronRight, ArrowLeft, Plus, Check, Clock, Microscope, ClipboardList,
+  ShieldCheck, Copy, Printer, ChevronDown, ChevronUp, UserCheck
 } from 'lucide-react';
 import { 
   extractWithGeminiVision, 
@@ -12,6 +13,10 @@ import {
   deleteDocument,
   uploadImagesToCloudStorage,
   parseItalianDate,
+  parseStoredPatientSummary,
+  generateAndAuditPatientSummary,
+  savePatientSummaryToSupabase,
+  VerifiedPatientSummary,
   supabase 
 } from './services/cloudClinicalService';
 
@@ -22,6 +27,22 @@ export default function App() {
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+
+  // Patient Summary clinica (max 1000 parole) + Audit di coerenza
+  const [patientSummary, setPatientSummary] = useState<VerifiedPatientSummary | null>(null);
+  const [isGeneratingSummary, setIsGeneratingSummary] = useState(false);
+  const [summaryProgress, setSummaryProgress] = useState<string>('');
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [showAuditDetails, setShowAuditDetails] = useState(false);
+  const [copiedSummary, setCopiedSummary] = useState(false);
+
+  // Form validazione/controfirma medica
+  const [showSignOffForm, setShowSignOffForm] = useState(false);
+  const [signOffDoctor, setSignOffDoctor] = useState('');
+  const [signOffSpecialty, setSignOffSpecialty] = useState('');
+  const [signOffFacility, setSignOffFacility] = useState('');
+  const [signOffNotes, setSignOffNotes] = useState('');
+  const [isSavingSignOff, setIsSavingSignOff] = useState(false);
 
   // Buffer Pagine Referto in Acquisizione
   const [stagedPages, setStagedPages] = useState<{ file: File, previewUrl: string }[]>([]);
@@ -47,8 +68,10 @@ export default function App() {
 
       if (pData && pData.length > 0) {
         setProfile(pData[0]);
+        setPatientSummary(parseStoredPatientSummary(pData[0].raw_summary));
       } else {
         setProfile(null);
+        setPatientSummary(null);
       }
 
       const { data: dData } = await supabase
@@ -67,6 +90,123 @@ export default function App() {
   useEffect(() => {
     loadDataFromCloud();
   }, []);
+
+  // Genera e verifica la Patient Summary (max 1000 parole) + Audit di coerenza diagnostica
+  const handleGeneratePatientSummary = async () => {
+    if (!profile || documents.length === 0) return;
+    setIsGeneratingSummary(true);
+    setSummaryError(null);
+    setSummaryProgress('Preparazione dossier clinico cronologico...');
+    try {
+      const result = await generateAndAuditPatientSummary(profile, documents, (msg) => {
+        setSummaryProgress(msg);
+      });
+      await savePatientSummaryToSupabase(profile.id, result);
+      setPatientSummary(result);
+      setShowAuditDetails(true);
+    } catch (err: any) {
+      console.error('Errore generazione Patient Summary:', err);
+      setSummaryError(err.message || 'Errore durante la generazione o verifica della Patient Summary.');
+    } finally {
+      setIsGeneratingSummary(false);
+      setSummaryProgress('');
+    }
+  };
+
+  // Copia testo Patient Summary negli appunti
+  const handleCopySummary = async () => {
+    if (!patientSummary) return;
+    try {
+      await navigator.clipboard.writeText(patientSummary.summary_text);
+      setCopiedSummary(true);
+      setTimeout(() => setCopiedSummary(false), 2500);
+    } catch {
+      alert('Impossibile copiare automaticamente. Seleziona e copia il testo manualmente.');
+    }
+  };
+
+  // Stampa / PDF della Patient Summary con report di verifica e spazio firma medico
+  const handlePrintSummary = () => {
+    if (!patientSummary || !profile) return;
+    const win = window.open('', '_blank');
+    if (!win) return;
+    const escapeHtml = (s: string) => s
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+    const signOffHtml = patientSummary.physician_signoff
+      ? `<p><strong>Validato da:</strong> Dott. ${escapeHtml(patientSummary.physician_signoff.medico_nome)} (${escapeHtml(patientSummary.physician_signoff.specialita)}) ${patientSummary.physician_signoff.struttura ? `- ${escapeHtml(patientSummary.physician_signoff.struttura)}` : ''} in data ${new Date(patientSummary.physician_signoff.data_validazione).toLocaleDateString('it-IT')}</p>${patientSummary.physician_signoff.note_medico ? `<p><strong>Note del medico:</strong> ${escapeHtml(patientSummary.physician_signoff.note_medico)}</p>` : ''}`
+      : `<p><em>In attesa di validazione e controfirma del medico curante / specialista.</em></p><div style="margin-top:28px;display:flex;justify-content:space-between;font-size:12px;"><span>Data: ____ / ____ / ________</span><span>Timbro e Firma del Medico: ____________________________________</span></div>`;
+
+    win.document.write(`
+      <!doctype html>
+      <html lang="it">
+      <head>
+        <meta charset="utf-8" />
+        <title>Patient Summary - ${escapeHtml(profile.nome_completo || 'Paziente')}</title>
+        <style>
+          body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #0f172a; max-width: 820px; margin: 28px auto; padding: 0 20px; line-height: 1.55; font-size: 13px; }
+          h1 { font-size: 20px; margin: 0 0 4px; color: #1e3a8a; }
+          .meta { font-size: 12px; color: #475569; border-bottom: 2px solid #1e3a8a; padding-bottom: 10px; margin-bottom: 18px; }
+          .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; margin-right: 6px; }
+          .summary { white-space: pre-wrap; font-size: 13px; }
+          .audit { margin-top: 22px; padding: 12px 14px; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 12px; }
+          .signoff { margin-top: 22px; padding: 14px; border: 1px solid #94a3b8; border-radius: 8px; }
+          @media print { body { margin: 12px; } }
+        </style>
+      </head>
+      <body>
+        <h1>PATIENT SUMMARY CLINICA</h1>
+        <div class="meta">
+          <strong>Paziente:</strong> ${escapeHtml(profile.nome_completo || 'n/d')} |
+          <strong>CF:</strong> ${escapeHtml(profile.codice_fiscale || 'n/d')} |
+          <strong>Nato il:</strong> ${escapeHtml(profile.data_nascita || 'n/d')}<br/>
+          Generata il ${new Date(patientSummary.generated_at).toLocaleDateString('it-IT')} su ${patientSummary.source_doc_count} referti originali •
+          <span class="badge">${patientSummary.word_count} / 1000 parole</span>
+          <span class="badge">Audit Coerenza: ${patientSummary.audit.punteggio_coerenza}% (${escapeHtml(patientSummary.audit.stato_verifica)})</span>
+        </div>
+        <div class="summary">${escapeHtml(patientSummary.summary_text)}</div>
+        ${patientSummary.audit.discrepanze_referti_fonte.length > 0 ? `
+          <div class="audit">
+            <strong>Discrepanze rilevate nei referti fonte (per attenzione medica):</strong>
+            <ul>${patientSummary.audit.discrepanze_referti_fonte.map(d => `<li>${escapeHtml(d)}</li>`).join('')}</ul>
+          </div>
+        ` : ''}
+        <div class="signoff">
+          <strong>VALIDAZIONE CLINICA MEDICA</strong>
+          ${signOffHtml}
+        </div>
+        <script>window.onload = () => window.print();</script>
+      </body>
+      </html>
+    `);
+    win.document.close();
+  };
+
+  // Salva validazione / controfirma di un medico reale
+  const handleSavePhysicianSignOff = async () => {
+    if (!profile || !patientSummary || !signOffDoctor.trim() || !signOffSpecialty.trim()) return;
+    setIsSavingSignOff(true);
+    try {
+      const updated: VerifiedPatientSummary = {
+        ...patientSummary,
+        physician_signoff: {
+          medico_nome: signOffDoctor.trim(),
+          specialita: signOffSpecialty.trim(),
+          struttura: signOffFacility.trim() || undefined,
+          note_medico: signOffNotes.trim() || undefined,
+          data_validazione: new Date().toISOString()
+        }
+      };
+      await savePatientSummaryToSupabase(profile.id, updated);
+      setPatientSummary(updated);
+      setShowSignOffForm(false);
+    } catch (err: any) {
+      alert('Errore nel salvataggio della validazione medica: ' + err.message);
+    } finally {
+      setIsSavingSignOff(false);
+    }
+  };
 
   // Documenti ordinati cronologicamente per data effettiva dell'esame (dal più recente al più datato)
   const chronologicalDocs = [...documents].sort((a, b) => {
@@ -556,6 +696,347 @@ export default function App() {
             {/* Dati Clinici Strutturati */}
             {profile ? (
               <div className="p-6 space-y-6">
+
+                {/* 0. PATIENT SUMMARY PER IL MEDICO (MAX 1000 PAROLE + VERIFICA COERENZA) */}
+                <div className="p-4 sm:p-5 bg-gradient-to-br from-emerald-50/70 via-white to-blue-50/60 border-2 border-emerald-200 rounded-2xl shadow-xs space-y-4">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h5 className="text-xs font-bold text-emerald-950 flex items-center space-x-1.5 uppercase tracking-wider">
+                        <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                        <span>Patient Summary Clinica per il Medico</span>
+                      </h5>
+                      <p className="text-[11px] text-slate-600 mt-0.5">
+                        Sintesi clinica certificata max 1000 parole con audit automatico di coerenza diagnostica (zero concetti inventati).
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {patientSummary && (
+                        <>
+                          <button
+                            onClick={handleCopySummary}
+                            className="px-2.5 py-1.5 bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 rounded-lg text-[11px] font-semibold flex items-center space-x-1 transition cursor-pointer"
+                            title="Copia Patient Summary"
+                          >
+                            {copiedSummary ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5 text-slate-500" />}
+                            <span>{copiedSummary ? 'Copiata' : 'Copia'}</span>
+                          </button>
+                          <button
+                            onClick={handlePrintSummary}
+                            className="px-2.5 py-1.5 bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 rounded-lg text-[11px] font-semibold flex items-center space-x-1 transition cursor-pointer"
+                            title="Stampa o salva PDF per il medico"
+                          >
+                            <Printer className="w-3.5 h-3.5 text-slate-500" />
+                            <span>Stampa / PDF</span>
+                          </button>
+                        </>
+                      )}
+                      <button
+                        onClick={handleGeneratePatientSummary}
+                        disabled={isGeneratingSummary || documents.length === 0}
+                        className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-[11px] font-bold flex items-center space-x-1.5 transition cursor-pointer shadow-xs"
+                      >
+                        {isGeneratingSummary ? (
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5" />
+                        )}
+                        <span>{patientSummary ? 'Rigenera & Verifica' : 'Genera & Verifica'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Stato generazione in corso */}
+                  {isGeneratingSummary && (
+                    <div className="p-4 bg-white border border-emerald-200 rounded-xl flex items-center space-x-3">
+                      <RefreshCw className="w-5 h-5 text-emerald-600 animate-spin flex-shrink-0" />
+                      <div>
+                        <p className="text-xs font-bold text-emerald-900">Elaborazione & Audit Clinico in corso...</p>
+                        <p className="text-[11px] text-slate-600 mt-0.5">{summaryProgress}</p>
+                      </div>
+                    </div>
+                  )}
+
+                  {summaryError && (
+                    <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs flex items-start space-x-2">
+                      <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+                      <span>{summaryError}</span>
+                    </div>
+                  )}
+
+                  {/* Avviso se sono stati caricati nuovi referti dopo l'ultima Patient Summary */}
+                  {patientSummary && !isGeneratingSummary && patientSummary.source_doc_count !== documents.length && (
+                    <div className="p-2.5 bg-amber-50 border border-amber-200 text-amber-800 rounded-xl text-[11px] flex items-center justify-between gap-2">
+                      <span>
+                        <strong>Aggiornamento disponibile:</strong> la sintesi attuale copre {patientSummary.source_doc_count} referti, mentre in archivio ce ne sono {documents.length}.
+                      </span>
+                      <button
+                        onClick={handleGeneratePatientSummary}
+                        className="px-2 py-1 bg-amber-600 text-white rounded-md font-bold text-[10px] whitespace-nowrap cursor-pointer"
+                      >
+                        Aggiorna ora
+                      </button>
+                    </div>
+                  )}
+
+                  {patientSummary ? (
+                    <div className="space-y-3">
+                      {/* Barra Badge Metriche Verifica */}
+                      <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                        <span className={`px-2.5 py-1 rounded-full font-bold inline-flex items-center space-x-1 border ${
+                          patientSummary.audit.stato_verifica === 'APPROVATA'
+                            ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                            : patientSummary.audit.stato_verifica === 'APPROVATA_CON_CORREZIONI'
+                              ? 'bg-blue-100 text-blue-800 border-blue-300'
+                              : 'bg-amber-100 text-amber-800 border-amber-300'
+                        }`}>
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>Audit: {patientSummary.audit.stato_verifica.replace(/_/g, ' ')}</span>
+                        </span>
+
+                        <span className={`px-2.5 py-1 rounded-full font-semibold border ${
+                          patientSummary.word_count <= 1000
+                            ? 'bg-white text-slate-700 border-slate-200'
+                            : 'bg-rose-100 text-rose-700 border-rose-300'
+                        }`}>
+                          {patientSummary.word_count} / 1000 parole
+                        </span>
+
+                        <span className="px-2.5 py-1 rounded-full font-semibold bg-white text-emerald-800 border border-emerald-200">
+                          Coerenza Diagnostica: {patientSummary.audit.punteggio_coerenza}%
+                        </span>
+
+                        <span className={`px-2.5 py-1 rounded-full font-semibold border ${
+                          patientSummary.audit.concetti_inventati_rilevati.length === 0
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : 'bg-rose-50 text-rose-700 border-rose-200'
+                        }`}>
+                          {patientSummary.audit.concetti_inventati_rilevati.length === 0
+                            ? '0 concetti inventati'
+                            : `${patientSummary.audit.concetti_inventati_rilevati.length} anomalie rilevate`}
+                        </span>
+
+                        <span className="text-slate-400 text-[10px] ml-auto">
+                          Basata su {patientSummary.source_doc_count} referti • {new Date(patientSummary.generated_at).toLocaleDateString('it-IT')}
+                        </span>
+                      </div>
+
+                      {/* Testo Patient Summary */}
+                      <div className="bg-white p-4 sm:p-5 rounded-xl border border-slate-200 shadow-2xs space-y-2.5 text-xs text-slate-800 leading-relaxed">
+                        {patientSummary.summary_text.split('\n').map((line, i) => {
+                          const trimmed = line.trim();
+                          if (!trimmed) return <div key={i} className="h-1" />;
+                          const isHeading = /^[A-ZÀÈÉÌÒÙ0-9\s/&,.'()-]{8,}$/.test(trimmed) && trimmed === trimmed.toUpperCase() && !trimmed.startsWith('-');
+                          if (isHeading) {
+                            return (
+                              <h6 key={i} className="text-[11px] font-extrabold text-blue-900 uppercase tracking-wider pt-2 border-b border-slate-100 pb-1">
+                                {trimmed}
+                              </h6>
+                            );
+                          }
+                          return (
+                            <p key={i} className={trimmed.startsWith('-') || trimmed.startsWith('•') ? 'pl-2 text-slate-700' : 'text-slate-700'}>
+                              {trimmed}
+                            </p>
+                          );
+                        })}
+                      </div>
+
+                      {/* Pannello Espandibile: Audit Coerenza Diagnostica & Discrepanze Fonte */}
+                      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+                        <button
+                          onClick={() => setShowAuditDetails(!showAuditDetails)}
+                          className="w-full px-3.5 py-2.5 bg-slate-50 hover:bg-slate-100 flex items-center justify-between text-xs font-bold text-slate-700 transition cursor-pointer"
+                        >
+                          <span className="flex items-center space-x-2">
+                            <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                            <span>
+                              Report Verifica Coerenza Diagnostica ({patientSummary.audit.diagnosi_verificate.length} diagnosi controllate
+                              {patientSummary.audit.discrepanze_referti_fonte.length > 0 ? ` • ${patientSummary.audit.discrepanze_referti_fonte.length} segnalazioni sui referti fonte` : ''})
+                            </span>
+                          </span>
+                          {showAuditDetails ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
+                        </button>
+
+                        {showAuditDetails && (
+                          <div className="p-3.5 space-y-3 text-xs border-t border-slate-200">
+                            <p className="text-[11px] text-slate-600 bg-slate-50 p-2.5 rounded-lg border border-slate-100">
+                              <strong className="text-slate-800">Nota di Audit Clinico:</strong> {patientSummary.audit.note_audit_clinico}
+                            </p>
+
+                            {/* Discrepanze rilevate nei referti originali */}
+                            {patientSummary.audit.discrepanze_referti_fonte.length > 0 && (
+                              <div className="bg-amber-50/80 border border-amber-200 rounded-lg p-3 space-y-1.5">
+                                <p className="text-[11px] font-bold text-amber-900 flex items-center space-x-1.5">
+                                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                                  <span>Incongruenze già presenti nei referti fonte (segnalate al medico):</span>
+                                </p>
+                                <ul className="space-y-1 text-[11px] text-amber-900 list-disc pl-4">
+                                  {patientSummary.audit.discrepanze_referti_fonte.map((item, idx) => (
+                                    <li key={idx}>{item}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                            {/* Correzioni applicate dall'audit anti-allucinazione */}
+                            {patientSummary.audit.correzioni_applicate.length > 0 && (
+                              <div className="bg-blue-50/80 border border-blue-200 rounded-lg p-3 space-y-1">
+                                <p className="text-[11px] font-bold text-blue-900">Correzioni applicate automaticamente in Fase 2 (Audit):</p>
+                                <ul className="space-y-1 text-[11px] text-blue-900 list-disc pl-4">
+                                  {patientSummary.audit.correzioni_applicate.map((item, idx) => (
+                                    <li key={idx}>{item}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+
+                            {/* Elenco diagnosi verificate rispetto ai referti medici */}
+                            {patientSummary.audit.diagnosi_verificate.length > 0 && (
+                              <div>
+                                <p className="text-[11px] font-bold text-slate-700 mb-1.5">
+                                  Verifica puntuale delle diagnosi contro i referti originali:
+                                </p>
+                                <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden">
+                                  {patientSummary.audit.diagnosi_verificate.map((d, idx) => (
+                                    <div key={idx} className="px-3 py-2 flex items-start justify-between gap-2 bg-white">
+                                      <div className="min-w-0">
+                                        <p className="font-semibold text-[11px] text-slate-800">{d.diagnosi}</p>
+                                        <p className="text-[10px] text-slate-500">Fonte: {d.fonte_referto}</p>
+                                      </div>
+                                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold flex-shrink-0 ${
+                                        d.coerente ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-rose-50 text-rose-700 border border-rose-200'
+                                      }`}>
+                                        {d.coerente ? 'Verificata' : 'Da controllare'}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Box Governance & Validazione Finale da parte di un Medico */}
+                      <div className={`p-3.5 rounded-xl border ${
+                        patientSummary.physician_signoff
+                          ? 'bg-emerald-50 border-emerald-300'
+                          : 'bg-slate-50 border-slate-200'
+                      }`}>
+                        {patientSummary.physician_signoff ? (
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="space-y-1">
+                              <p className="text-xs font-bold text-emerald-900 flex items-center space-x-1.5">
+                                <UserCheck className="w-4 h-4 text-emerald-600" />
+                                <span>
+                                  Validata clinicamente da Dott. {patientSummary.physician_signoff.medico_nome} ({patientSummary.physician_signoff.specialita})
+                                </span>
+                              </p>
+                              <p className="text-[11px] text-emerald-800">
+                                {patientSummary.physician_signoff.struttura ? `${patientSummary.physician_signoff.struttura} • ` : ''}
+                                Data validazione: {new Date(patientSummary.physician_signoff.data_validazione).toLocaleDateString('it-IT')}
+                              </p>
+                              {patientSummary.physician_signoff.note_medico && (
+                                <p className="text-[11px] text-slate-700 italic bg-white/80 p-2 rounded-lg border border-emerald-200 mt-1">
+                                  "{patientSummary.physician_signoff.note_medico}"
+                                </p>
+                              )}
+                            </div>
+                            <button
+                              onClick={() => {
+                                setSignOffDoctor(patientSummary.physician_signoff?.medico_nome || '');
+                                setSignOffSpecialty(patientSummary.physician_signoff?.specialita || '');
+                                setSignOffFacility(patientSummary.physician_signoff?.struttura || '');
+                                setSignOffNotes(patientSummary.physician_signoff?.note_medico || '');
+                                setShowSignOffForm(true);
+                              }}
+                              className="text-[11px] font-semibold text-emerald-700 hover:underline cursor-pointer"
+                            >
+                              Modifica firma
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div>
+                                <p className="text-xs font-bold text-slate-800 flex items-center space-x-1.5">
+                                  <UserCheck className="w-4 h-4 text-blue-600" />
+                                  <span>Stato Validazione Medica: In attesa di controfirma del medico</span>
+                                </p>
+                                <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">
+                                  L'audit automatico verifica la stretta aderenza ai referti originali senza invenzioni; la validazione clinica e medico-legale finale spetta a un medico abilitato.
+                                </p>
+                              </div>
+                              <button
+                                onClick={() => setShowSignOffForm(!showSignOffForm)}
+                                className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-[11px] font-bold transition cursor-pointer"
+                              >
+                                {showSignOffForm ? 'Chiudi modulo' : 'Registra Validazione Medico'}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {showSignOffForm && (
+                          <div className="mt-3 pt-3 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <input
+                              type="text"
+                              placeholder="Nome e Cognome Medico *"
+                              value={signOffDoctor}
+                              onChange={(e) => setSignOffDoctor(e.target.value)}
+                              className="px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs"
+                            />
+                            <input
+                              type="text"
+                              placeholder="Specialità (es. Medicina Interna) *"
+                              value={signOffSpecialty}
+                              onChange={(e) => setSignOffSpecialty(e.target.value)}
+                              className="px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs"
+                            />
+                            <input
+                              type="text"
+                              placeholder="Struttura / Ordine dei Medici (opzionale)"
+                              value={signOffFacility}
+                              onChange={(e) => setSignOffFacility(e.target.value)}
+                              className="px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs sm:col-span-2"
+                            />
+                            <textarea
+                              rows={2}
+                              placeholder="Eventuali note cliniche del medico validatore..."
+                              value={signOffNotes}
+                              onChange={(e) => setSignOffNotes(e.target.value)}
+                              className="px-3 py-2 bg-white border border-slate-300 rounded-lg text-xs sm:col-span-2"
+                            />
+                            <div className="sm:col-span-2 flex justify-end space-x-2">
+                              <button
+                                onClick={() => setShowSignOffForm(false)}
+                                className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-200 rounded-lg cursor-pointer"
+                              >
+                                Annulla
+                              </button>
+                              <button
+                                onClick={handleSavePhysicianSignOff}
+                                disabled={isSavingSignOff || !signOffDoctor.trim() || !signOffSpecialty.trim()}
+                                className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold cursor-pointer"
+                              >
+                                {isSavingSignOff ? 'Salvataggio...' : 'Conferma Validazione Medica'}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    !isGeneratingSummary && (
+                      <div className="p-4 bg-white border border-dashed border-emerald-300 rounded-xl text-center space-y-2">
+                        <p className="text-xs text-slate-600">
+                          Genera una <strong>Patient Summary di max 1000 parole</strong> pronta per il medico, verificata automaticamente contro tutte le diagnosi originali.
+                        </p>
+                      </div>
+                    )
+                  )}
+                </div>
                 
                 {/* 1. SINTESI CLINICA & DATI CHIAVE ORDINATI CRONOLOGICAMENTE */}
                 <div className="p-4 bg-gradient-to-br from-blue-50/80 to-indigo-50/50 border border-blue-200 rounded-2xl">

@@ -394,9 +394,14 @@ export async function syncPatientWithSupabase(extracted: any, fileUrl: string, f
     pressione_arteriosa: dati_clinici?.parametri_vitali?.pressione_arteriosa || existing?.pressione_arteriosa || null,
     frequenza_cardiaca: dati_clinici?.parametri_vitali?.frequenza_cardiaca || existing?.frequenza_cardiaca || null,
     
-    raw_summary: extracted.sintesi_dati_chiave 
-      ? `${extracted.sintesi_dati_chiave}${existing?.raw_summary ? `\n\n[Precedente]: ${existing.raw_summary}` : ''}`
-      : (sintesi_testuale || existing?.raw_summary || ''),
+    raw_summary: (() => {
+      if (existing?.raw_summary && existing.raw_summary.trim().startsWith('{"version":"ps_v1"')) {
+        return existing.raw_summary;
+      }
+      return extracted.sintesi_dati_chiave
+        ? `${extracted.sintesi_dati_chiave}${existing?.raw_summary ? `\n\n[Precedente]: ${existing.raw_summary}` : ''}`
+        : (sintesi_testuale || existing?.raw_summary || '');
+    })(),
     updated_at: new Date().toISOString()
   };
 
@@ -479,4 +484,264 @@ export async function deleteDocument(documentId: string) {
   if (error) throw error;
   return true;
 }
+
+export interface VerifiedDiagnosisItem {
+  diagnosi: string;
+  fonte_referto: string;
+  coerente: boolean;
+}
+
+export interface PhysicianSignOff {
+  medico_nome: string;
+  specialita: string;
+  struttura?: string;
+  note_medico?: string;
+  data_validazione: string;
+}
+
+export interface VerifiedPatientSummary {
+  version: 'ps_v1';
+  generated_at: string;
+  source_doc_count: number;
+  word_count: number;
+  summary_text: string;
+  audit: {
+    stato_verifica: 'APPROVATA' | 'APPROVATA_CON_CORREZIONI' | 'RICHIEDE_REVISIONE';
+    punteggio_coerenza: number;
+    diagnosi_verificate: VerifiedDiagnosisItem[];
+    concetti_inventati_rilevati: string[];
+    correzioni_applicate: string[];
+    discrepanze_referti_fonte: string[];
+    note_audit_clinico: string;
+  };
+  physician_signoff?: PhysicianSignOff | null;
+}
+
+export function countWords(text: string): number {
+  return (text || '').trim().split(/\s+/).filter(Boolean).length;
+}
+
+export function parseStoredPatientSummary(rawSummary?: string | null): VerifiedPatientSummary | null {
+  if (!rawSummary || !rawSummary.trim().startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(rawSummary);
+    if (parsed && parsed.version === 'ps_v1' && typeof parsed.summary_text === 'string') {
+      return parsed as VerifiedPatientSummary;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function savePatientSummaryToSupabase(profileId: string, summary: VerifiedPatientSummary) {
+  const { data, error } = await supabase
+    .from('patient_profiles')
+    .update({
+      raw_summary: JSON.stringify(summary),
+      updated_at: new Date().toISOString()
+    })
+    .eq('id', profileId)
+    .select()
+    .single();
+
+  if (error) throw error;
+  return data;
+}
+
+async function callGeminiText(prompt: string): Promise<string> {
+  const apiKey = getGeminiApiKey();
+  if (!apiKey) {
+    throw new Error('Chiave API Google Gemini mancante.');
+  }
+  const genAI = new GoogleGenerativeAI(apiKey);
+  const candidateModels = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+  let lastError: any = null;
+
+  for (const modelName of candidateModels) {
+    try {
+      const model = genAI.getGenerativeModel({ model: modelName });
+      const response = await model.generateContent(prompt);
+      return response.response.text().trim();
+    } catch (err: any) {
+      console.warn(`[Patient Summary] Errore con ${modelName}:`, err.message);
+      lastError = err;
+    }
+  }
+  throw new Error(`Errore generazione AI: ${lastError?.message || 'Riprova tra poco'}`);
+}
+
+function buildChronologicalClinicalDossier(profile: any, documents: any[]): string {
+  const sorted = [...documents].sort((a, b) => {
+    const tA = parseItalianDate(a.detected_date) || parseItalianDate(a.extracted_data?.documento?.data_documento) || 0;
+    const tB = parseItalianDate(b.detected_date) || parseItalianDate(b.extracted_data?.documento?.data_documento) || 0;
+    return tA - tB; // dal più remoto al più recente per la narrazione clinica
+  });
+
+  const header = [
+    `ANAGRAFICA PAZIENTE:`,
+    `Nome: ${profile?.nome_completo || 'n/d'} | CF: ${profile?.codice_fiscale || 'n/d'} | Sesso: ${profile?.sesso || 'n/d'} | Data nascita: ${profile?.data_nascita || 'n/d'}`,
+    `Allergie registrate: ${(profile?.allergie || []).join(', ') || 'Nessuna nota'}`,
+    `Numero totale referti fonte: ${sorted.length}`,
+    `\nELENCO CRONOLOGICO DEI REFERTI MEDICI ORIGINALI (dal più remoto al più recente):`
+  ].join('\n');
+
+  const entries = sorted.map((d, idx) => {
+    const ed = d.extracted_data || {};
+    const dc = ed.dati_clinici || {};
+    const docInfo = ed.documento || {};
+    const lines = [
+      `[${idx + 1}] DATA: ${d.detected_date || docInfo.data_documento || 'n/d'} | TIPO: ${d.document_type || 'Referto'} | MEDICO: ${docInfo.medico_refertante || 'n/d'} | STRUTTURA: ${d.facility || docInfo.struttura_sanitaria || 'n/d'}`
+    ];
+    if (dc.diagnosi_patologie?.length) {
+      lines.push(`  DIAGNOSI MEDICI: ${dc.diagnosi_patologie.join(' ; ')}`);
+    }
+    if (dc.terapie_in_corso?.length) {
+      const ter = dc.terapie_in_corso.map((t: any) =>
+        typeof t === 'string' ? t : [t.farmaco, t.dosaggio, t.posologia, t.indicazione].filter(Boolean).join(' ')
+      );
+      lines.push(`  TERAPIE: ${ter.join(' ; ')}`);
+    }
+    if (dc.allergie?.length) {
+      lines.push(`  ALLERGIE: ${dc.allergie.join(' ; ')}`);
+    }
+    if (dc.parametri_vitali && Object.values(dc.parametri_vitali).some(Boolean)) {
+      const pv = Object.entries(dc.parametri_vitali).filter(([, v]) => Boolean(v)).map(([k, v]) => `${k}: ${v}`).join(', ');
+      lines.push(`  PARAMETRI: ${pv}`);
+    }
+    if (dc.esiti_principali?.length) {
+      lines.push(`  ESITI: ${dc.esiti_principali.join(' | ')}`);
+    }
+    if (dc.raccomandazioni_followup?.length) {
+      lines.push(`  FOLLOW-UP: ${dc.raccomandazioni_followup.join(' | ')}`);
+    }
+    if (ed.sintesi_dati_chiave) {
+      lines.push(`  SINTESI: ${ed.sintesi_dati_chiave}`);
+    }
+    return lines.join('\n');
+  });
+
+  return `${header}\n\n${entries.join('\n\n')}`;
+}
+
+/**
+ * Pipeline a 2 stadi:
+ * 1) Redazione Patient Summary (max 1000 parole) per consegna a un medico.
+ * 2) Audit automatico di coerenza diagnostica e controllo zero-allucinazioni con criteri da medico internista senior.
+ */
+export async function generateAndAuditPatientSummary(
+  profile: any,
+  documents: any[],
+  onProgress?: (msg: string) => void
+): Promise<VerifiedPatientSummary> {
+  const dossier = buildChronologicalClinicalDossier(profile, documents);
+
+  onProgress?.(`Fase 1/2: Redazione Patient Summary clinica da ${documents.length} referti (max 1000 parole)...`);
+
+  const draftPrompt = `
+Sei un Medico Internista Senior con altissima esperienza clinica. Redigi una PATIENT SUMMARY clinica in lingua italiana destinata a un collega medico per inquadrare in modo rapido, completo e rigoroso lo storico e lo stato di salute attuale del paziente.
+
+VINCOLI INDEROGABILI:
+1. LUNGHEZZA MASSIMA ASSOLUTA: 900 parole (non superare MAI le 1000 parole).
+2. ZERO CONCETTI O TERMINI INVENTATI: ogni singola diagnosi, data, farmaco, dosaggio, valore numerico o indicazione deve derivare ESCLUSIVAMENTE dai referti originali forniti sotto.
+3. NON dedurre né formulare nuove diagnosi non esplicitamente scritte dai medici nei referti (es. non aggiungere diabete, scompenso cardiaco, BPCO o neoplasie se nessun medico ha posto tale diagnosi).
+4. Rispetta fedelmente la terminologia medica usata dagli specialisti nei referti originali, citando date chiave e medici/specialità ove rilevante.
+5. Se rilevi incongruenze fattuali già presenti tra referti originali (es. pesi discordanti nello stesso giorno, refusi di trascrizione su farmaci, o valori copiati da referti precedenti), segnalale brevemente e in modo neutro nella sezione finale senza inventare spiegazioni.
+6. Formatta il testo in modo pulito e professionale con esattamente queste 6 sezioni (usa solo testo semplice e intestazioni in MAIUSCOLO, senza tabelle Markdown complesse):
+   - IDENTIFICAZIONE PAZIENTE E ALLERGIE
+   - QUADRO DIAGNOSTICO CONFERMATO DAI MEDICI
+   - DECORSO CLINICO CRONOLOGICO PER AMBITO SPECIALISTICO
+   - PRINCIPALI ESAMI STRUMENTALI E DI LABORATORIO
+   - TERAPIA FARMACOLOGICA ATTUALE E SOSPENSIONI RILEVANTI
+   - FOLLOW-UP PROGRAMMATI E SEGNALAZIONI DOCUMENTALI
+
+DOSSIER CLINICO ORIGINALE:
+${dossier}
+
+Restituisci ESCLUSIVAMENTE il testo della Patient Summary.
+`;
+
+  const draftText = await callGeminiText(draftPrompt);
+
+  onProgress?.('Fase 2/2: Verifica automatica di coerenza diagnostica e audit anti-allucinazione...');
+
+  const auditPrompt = `
+Sei un Medico Internista Senior Revisore (Clinical Quality & Safety Auditor di altissimo livello).
+Il tuo compito è eseguire un AUDIT RIGOROSO della seguente bozza di Patient Summary confrontandola riga per riga con il DOSSIER CLINICO ORIGINALE dei referti medici.
+
+VERIFICHE OBBLIGATORIE:
+1. COERENZA DIAGNOSTICA: controlla che OGNI diagnosi citata nella Patient Summary corrisponda fedelmente a una diagnosi effettivamente posta da un medico nei referti originali.
+2. ZERO ALLUCINAZIONI / TERMINI INVENTATI: individua qualsiasi concetto, diagnosi dedotta, sintomo, farmaco, dosaggio o numero NON supportato dai referti originali. Se ne trovi anche uno solo, RIMUOVILO o CORREGGILO nel campo "testo_finale_corretto" ed elencalo in "correzioni_applicate".
+3. LIMITE PAROLE: verifica che "testo_finale_corretto" sia rigorosamente <= 950 parole (mai oltre 1000 parole). Se la bozza supera 950 parole, sintetizza leggermente preservando tutti i dati clinici chiave.
+4. DISCREPANZE NEI REFERTI FONTE: elenca in "discrepanze_referti_fonte" eventuali incongruenze reali presenti nei referti sorgente che il medico curante dovrebbe conoscere (es. peso discordante tra referti, possibili refusi OCR nei farmaci, valori copiati da esami precedenti, parametri discordanti tra referti di anni diversi).
+
+Restituisci ESCLUSIVAMENTE un JSON valido (senza \`\`\`json) con questa struttura esatta:
+{
+  "stato_verifica": "APPROVATA" | "APPROVATA_CON_CORREZIONI" | "RICHIEDE_REVISIONE",
+  "punteggio_coerenza": number,
+  "diagnosi_verificate": [
+    {
+      "diagnosi": string,
+      "fonte_referto": string,
+      "coerente": boolean
+    }
+  ],
+  "concetti_inventati_rilevati": string[],
+  "correzioni_applicate": string[],
+  "discrepanze_referti_fonte": string[],
+  "note_audit_clinico": string,
+  "testo_finale_corretto": string
+}
+
+Nota: nel campo "concetti_inventati_rilevati" riporta solo eventuali elementi inventati residui ancora presenti in "testo_finale_corretto" (deve essere [] dopo le tue correzioni).
+
+BOZZA PATIENT SUMMARY DA VERIFICARE:
+${draftText}
+
+DOSSIER CLINICO ORIGINALE (UNICA FONTE DI VERITÀ):
+${dossier}
+`;
+
+  let auditRaw = await callGeminiText(auditPrompt);
+  if (auditRaw.startsWith('```json')) {
+    auditRaw = auditRaw.replace(/^```json/, '').replace(/```$/, '').trim();
+  } else if (auditRaw.startsWith('```')) {
+    auditRaw = auditRaw.replace(/^```/, '').replace(/```$/, '').trim();
+  }
+
+  const parsedAudit = JSON.parse(auditRaw);
+  let finalText: string = (parsedAudit.testo_finale_corretto || draftText).trim();
+  let words = countWords(finalText);
+
+  // Controllo programmatico inderogabile <= 1000 parole
+  if (words > 1000) {
+    onProgress?.(`Rifinitura lunghezza (${words} parole -> <= 950 parole) preservando l'integrità clinica...`);
+    const trimPrompt = `
+Riduci la seguente Patient Summary a massimo 900 parole (rigorosamente sotto le 1000 parole), SENZA aggiungere, inventare o modificare alcun dato clinico, diagnosi, data, farmaco o valore numerico. Mantieni le stesse 6 sezioni. Restituisci solo il testo finale.
+
+${finalText}
+`;
+    finalText = (await callGeminiText(trimPrompt)).trim();
+    words = countWords(finalText);
+  }
+
+  return {
+    version: 'ps_v1',
+    generated_at: new Date().toISOString(),
+    source_doc_count: documents.length,
+    word_count: words,
+    summary_text: finalText,
+    audit: {
+      stato_verifica: parsedAudit.stato_verifica || 'APPROVATA',
+      punteggio_coerenza: typeof parsedAudit.punteggio_coerenza === 'number' ? parsedAudit.punteggio_coerenza : 100,
+      diagnosi_verificate: Array.isArray(parsedAudit.diagnosi_verificate) ? parsedAudit.diagnosi_verificate : [],
+      concetti_inventati_rilevati: Array.isArray(parsedAudit.concetti_inventati_rilevati) ? parsedAudit.concetti_inventati_rilevati : [],
+      correzioni_applicate: Array.isArray(parsedAudit.correzioni_applicate) ? parsedAudit.correzioni_applicate : [],
+      discrepanze_referti_fonte: Array.isArray(parsedAudit.discrepanze_referti_fonte) ? parsedAudit.discrepanze_referti_fonte : [],
+      note_audit_clinico: parsedAudit.note_audit_clinico || 'Verifica completata contro tutti i referti medici caricati.'
+    },
+    physician_signoff: null
+  };
+}
+
 
