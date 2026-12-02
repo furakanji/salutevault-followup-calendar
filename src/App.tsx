@@ -5,7 +5,7 @@ import {
   Trash2, ShieldAlert, Camera, Edit3, Save, X, ExternalLink, Calendar,
   ChevronRight, ArrowLeft, Plus, Check, Clock, Microscope, ClipboardList,
   ShieldCheck, Copy, Printer, ChevronDown, ChevronUp, UserCheck, Upload, Search, History,
-  Share2, Lock, Eye, EyeOff, Link2, TrendingUp
+  Share2, Lock, Eye, EyeOff, Link2, TrendingUp, HeartPulse, FileClock
 } from 'lucide-react';
 import {
   extractWithGeminiVision,
@@ -16,18 +16,26 @@ import {
   parseItalianDate,
   parseStoredPatientSummary,
   parseStoredShareConfig,
+  parseStoredAnamnesis,
   generateAndAuditPatientSummary,
   savePatientSummaryToSupabase,
   saveShareConfigToSupabase,
+  saveAnamnesisToSupabase,
   reconcileTherapiesFromDocuments,
   splitTherapiesByStatus,
   DEFAULT_SHARE_CONFIG,
+  DEFAULT_ANAMNESIS,
   ShareAccessConfig,
+  PatientAnamnesis,
   VerifiedPatientSummary,
   supabase
 } from './services/cloudClinicalService';
 import { extractComparativeLabTrends } from './utils/labTrends';
 import LabTrendsSection from './components/LabTrendsSection';
+import {
+  PhysiologicalAnamnesisContent,
+  RemotePathologicalAnamnesisContent
+} from './components/AnamnesisSections';
 
 type SectionKey =
   | 'summary'
@@ -37,6 +45,8 @@ type SectionKey =
   | 'trends'
   | 'esami'
   | 'terapie'
+  | 'anamnesi_fisio'
+  | 'anamnesi_apr'
   | 'diagnosi'
   | 'parametri'
   | 'allergie';
@@ -160,10 +170,16 @@ export default function App() {
     trends: false,
     esami: false,
     terapie: false,
+    anamnesi_fisio: false,
+    anamnesi_apr: false,
     diagnosi: false,
     parametri: false,
     allergie: false
   });
+
+  // Anamnesi Fisiologica e Patologica Remota
+  const [anamnesis, setAnamnesis] = useState<PatientAnamnesis>(DEFAULT_ANAMNESIS);
+  const [isSavingAnamnesis, setIsSavingAnamnesis] = useState(false);
 
   // Ricerca rapida nella lista referti
   const [docSearchQuery, setDocSearchQuery] = useState('');
@@ -205,7 +221,18 @@ export default function App() {
     setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const archiveKeys: SectionKey[] = ['referti', 'timeline', 'trends', 'esami', 'terapie', 'diagnosi', 'parametri', 'allergie'];
+  const archiveKeys: SectionKey[] = [
+    'referti',
+    'timeline',
+    'trends',
+    'esami',
+    'terapie',
+    'anamnesi_fisio',
+    'anamnesi_apr',
+    'diagnosi',
+    'parametri',
+    'allergie'
+  ];
   const labTrendsSeries = useMemo(() => extractComparativeLabTrends(documents), [documents]);
   const allArchiveOpen = archiveKeys.every((k) => openSections[k]);
   const toggleAllArchive = () => {
@@ -234,9 +261,11 @@ export default function App() {
         setEditSharePin(cfg.pin);
         setProfile(pData[0]);
         setPatientSummary(parseStoredPatientSummary(pData[0].raw_summary));
+        setAnamnesis(parseStoredAnamnesis(pData[0].raw_summary));
       } else {
         setProfile(null);
         setPatientSummary(null);
+        setAnamnesis(DEFAULT_ANAMNESIS);
       }
 
       const { data: dData } = await supabase
@@ -252,6 +281,22 @@ export default function App() {
       }
     } catch (err: any) {
       console.error('Errore nel recupero dati Supabase:', err);
+    }
+  };
+
+  // Salva Anamnesi Fisiologica / Patologica Remota su Supabase
+  const handleSaveAnamnesis = async (next: PatientAnamnesis) => {
+    if (!profile) return;
+    setIsSavingAnamnesis(true);
+    try {
+      const updatedProfile = await saveAnamnesisToSupabase(profile.id, next);
+      setProfile(updatedProfile);
+      setAnamnesis(parseStoredAnamnesis(updatedProfile.raw_summary));
+      setSuccessMessage('Anamnesi salvata e sincronizzata su Supabase.');
+    } catch (err: any) {
+      alert('Errore salvataggio anamnesi: ' + err.message);
+    } finally {
+      setIsSavingAnamnesis(false);
     }
   };
 
@@ -1963,6 +2008,63 @@ export default function App() {
                 </div>
               )}
             </div>
+          </AccordionSection>
+        )}
+
+        {/* 7b. ANAMNESI FISIOLOGICA (ESPANDIBILE + COMPILABILE DALL'UTENTE) */}
+        {profile && (
+          <AccordionSection
+            title="Anamnesi Fisiologica"
+            subtitle="Fumo, alcol, abitudini alimentari, intolleranze, lavoro e stile di vita"
+            icon={
+              <div className="w-9 h-9 rounded-xl bg-teal-50 text-teal-600 flex items-center justify-center">
+                <HeartPulse className="w-5 h-5" />
+              </div>
+            }
+            badge={(() => {
+              const filled = Object.values(anamnesis.fisiologica).filter((v) => Boolean(v && v.trim())).length;
+              return (
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-teal-50 text-teal-800">
+                  {filled}/6 compilati
+                </span>
+              );
+            })()}
+            isOpen={openSections.anamnesi_fisio}
+            onToggle={() => toggleSection('anamnesi_fisio')}
+          >
+            <PhysiologicalAnamnesisContent
+              anamnesis={anamnesis}
+              isReadOnly={isReadOnlyMode}
+              isSaving={isSavingAnamnesis}
+              onSave={handleSaveAnamnesis}
+            />
+          </AccordionSection>
+        )}
+
+        {/* 7c. ANAMNESI PATOLOGICA REMOTA (ESPANDIBILE + AGGIUNTA/MODIFICA UTENTE) */}
+        {profile && (
+          <AccordionSection
+            title="Anamnesi Patologica Remota"
+            subtitle="Interventi chirurgici, eventi vascolari/cardiaci, traumi e storia pregressa"
+            icon={
+              <div className="w-9 h-9 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center">
+                <FileClock className="w-5 h-5" />
+              </div>
+            }
+            badge={
+              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-rose-50 text-rose-800">
+                {anamnesis.patologica_remota.length}
+              </span>
+            }
+            isOpen={openSections.anamnesi_apr}
+            onToggle={() => toggleSection('anamnesi_apr')}
+          >
+            <RemotePathologicalAnamnesisContent
+              anamnesis={anamnesis}
+              isReadOnly={isReadOnlyMode}
+              isSaving={isSavingAnamnesis}
+              onSave={handleSaveAnamnesis}
+            />
           </AccordionSection>
         )}
 

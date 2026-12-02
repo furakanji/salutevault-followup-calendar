@@ -65,6 +65,22 @@ Restituisci ESCLUSIVAMENTE un JSON valido con questa struttura:
     "esiti_principali": string[],
     "raccomandazioni_followup": string[]
   },
+  "anamnesi_fisiologica": {
+    "fumo": string | null,
+    "alcol": string | null,
+    "abitudini_alimentari": string | null,
+    "intolleranze": string | null,
+    "professione_esposizioni": string | null,
+    "altro": string | null
+  },
+  "anamnesi_patologica_remota": [
+    {
+      "categoria": "intervento" | "vascolare_cardiaco" | "trauma" | "altra_patologia",
+      "titolo": string,
+      "anno_o_data": string | null,
+      "dettagli": string | null
+    }
+  ],
   "sintesi_dati_chiave": string,
   "sintesi_testuale": string
 }
@@ -397,8 +413,50 @@ export async function syncPatientWithSupabase(extracted: any, fileUrl: string, f
     frequenza_cardiaca: dati_clinici?.parametri_vitali?.frequenza_cardiaca || existing?.frequenza_cardiaca || null,
     
     raw_summary: (() => {
-      if (existing?.raw_summary && existing.raw_summary.trim().startsWith('{"version":"ps_v1"')) {
-        return existing.raw_summary;
+      const hasExtractedAnamnesis =
+        (extracted?.anamnesi_fisiologica && Object.values(extracted.anamnesi_fisiologica).some(Boolean)) ||
+        (Array.isArray(extracted?.anamnesi_patologica_remota) && extracted.anamnesi_patologica_remota.length > 0);
+
+      if (existing?.raw_summary && existing.raw_summary.trim().startsWith('{')) {
+        try {
+          const base = JSON.parse(existing.raw_summary);
+          if (hasExtractedAnamnesis) {
+            const cur = parseStoredAnamnesis(existing.raw_summary);
+            const f = extracted.anamnesi_fisiologica || {};
+            const nextFisio = {
+              fumo: cur.fisiologica.fumo || f.fumo || '',
+              alcol: cur.fisiologica.alcol || f.alcol || '',
+              abitudini_alimentari: cur.fisiologica.abitudini_alimentari || f.abitudini_alimentari || '',
+              intolleranze: cur.fisiologica.intolleranze || f.intolleranze || '',
+              professione_esposizioni: cur.fisiologica.professione_esposizioni || f.professione_esposizioni || '',
+              attivita_sonno_altro: cur.fisiologica.attivita_sonno_altro || f.altro || ''
+            };
+            const existingTitles = new Set(cur.patologica_remota.map((e) => e.titolo.toLowerCase().trim()));
+            const docSource = `${documento?.tipo_documento || 'Referto'} (${documento?.data_documento || 'n/d'})`;
+            const newApr: AnamnesisEntry[] = (extracted.anamnesi_patologica_remota || [])
+              .filter((item: any) => item?.titolo && !existingTitles.has(String(item.titolo).toLowerCase().trim()))
+              .map((item: any, idx: number) => ({
+                id: `apr_${Date.now()}_${idx}`,
+                categoria: (['intervento', 'vascolare_cardiaco', 'trauma', 'altra_patologia'].includes(item.categoria)
+                  ? item.categoria
+                  : 'altra_patologia') as AnamnesisCategory,
+                titolo: String(item.titolo).trim(),
+                anno_o_data: item.anno_o_data || undefined,
+                dettagli: item.dettagli || undefined,
+                fonte: docSource,
+                manuale: false
+              }));
+            base.anamnesis = {
+              fisiologica: nextFisio,
+              patologica_remota: [...cur.patologica_remota, ...newApr],
+              updated_at: new Date().toISOString()
+            };
+            return JSON.stringify(base);
+          }
+          return existing.raw_summary;
+        } catch {
+          return existing.raw_summary;
+        }
       }
       return extracted.sintesi_dati_chiave
         ? `${extracted.sintesi_dati_chiave}${existing?.raw_summary ? `\n\n[Precedente]: ${existing.raw_summary}` : ''}`
@@ -512,6 +570,47 @@ export const DEFAULT_SHARE_CONFIG: ShareAccessConfig = {
   pin: '1977'
 };
 
+export type AnamnesisCategory =
+  | 'intervento'
+  | 'vascolare_cardiaco'
+  | 'trauma'
+  | 'altra_patologia';
+
+export interface AnamnesisEntry {
+  id: string;
+  categoria: AnamnesisCategory;
+  titolo: string;
+  anno_o_data?: string;
+  dettagli?: string;
+  fonte: string;
+  manuale?: boolean;
+}
+
+export interface PatientAnamnesis {
+  fisiologica: {
+    fumo: string;
+    alcol: string;
+    abitudini_alimentari: string;
+    intolleranze: string;
+    professione_esposizioni: string;
+    attivita_sonno_altro: string;
+  };
+  patologica_remota: AnamnesisEntry[];
+  updated_at?: string;
+}
+
+export const DEFAULT_ANAMNESIS: PatientAnamnesis = {
+  fisiologica: {
+    fumo: '',
+    alcol: '',
+    abitudini_alimentari: '',
+    intolleranze: '',
+    professione_esposizioni: '',
+    attivita_sonno_altro: ''
+  },
+  patologica_remota: []
+};
+
 export interface VerifiedPatientSummary {
   version: 'ps_v1';
   generated_at: string;
@@ -529,6 +628,7 @@ export interface VerifiedPatientSummary {
   };
   physician_signoff?: PhysicianSignOff | null;
   share_config?: ShareAccessConfig;
+  anamnesis?: PatientAnamnesis;
 }
 
 export function countWords(text: string): number {
@@ -567,8 +667,41 @@ export function parseStoredShareConfig(rawSummary?: string | null): ShareAccessC
   }
 }
 
+export function parseStoredAnamnesis(rawSummary?: string | null): PatientAnamnesis {
+  if (!rawSummary || !rawSummary.trim().startsWith('{')) {
+    return {
+      fisiologica: { ...DEFAULT_ANAMNESIS.fisiologica },
+      patologica_remota: []
+    };
+  }
+  try {
+    const parsed = JSON.parse(rawSummary);
+    const a = parsed?.anamnesis;
+    if (a && typeof a === 'object') {
+      return {
+        fisiologica: {
+          fumo: a.fisiologica?.fumo || '',
+          alcol: a.fisiologica?.alcol || '',
+          abitudini_alimentari: a.fisiologica?.abitudini_alimentari || '',
+          intolleranze: a.fisiologica?.intolleranze || '',
+          professione_esposizioni: a.fisiologica?.professione_esposizioni || '',
+          attivita_sonno_altro: a.fisiologica?.attivita_sonno_altro || ''
+        },
+        patologica_remota: Array.isArray(a.patologica_remota) ? a.patologica_remota : [],
+        updated_at: a.updated_at
+      };
+    }
+  } catch {
+    // fallback
+  }
+  return {
+    fisiologica: { ...DEFAULT_ANAMNESIS.fisiologica },
+    patologica_remota: []
+  };
+}
+
 export async function savePatientSummaryToSupabase(profileId: string, summary: VerifiedPatientSummary) {
-  // Preserva eventuale configurazione di condivisione esistente sul profilo
+  // Preserva configurazione condivisione e anamnesi esistenti sul profilo
   const { data: currentRow } = await supabase
     .from('patient_profiles')
     .select('raw_summary')
@@ -576,9 +709,11 @@ export async function savePatientSummaryToSupabase(profileId: string, summary: V
     .single();
 
   const existingShare = summary.share_config || parseStoredShareConfig(currentRow?.raw_summary);
+  const existingAnamnesis = summary.anamnesis || parseStoredAnamnesis(currentRow?.raw_summary);
   const payload: VerifiedPatientSummary = {
     ...summary,
-    share_config: existingShare
+    share_config: existingShare,
+    anamnesis: existingAnamnesis
   };
 
   const { data, error } = await supabase
@@ -636,6 +771,46 @@ export async function saveShareConfigToSupabase(profileId: string, config: Share
   return data;
 }
 
+export async function saveAnamnesisToSupabase(profileId: string, anamnesis: PatientAnamnesis) {
+  const { data: currentRow } = await supabase
+    .from('patient_profiles')
+    .select('raw_summary')
+    .eq('id', profileId)
+    .single();
+
+  let basePayload: any = {};
+  if (currentRow?.raw_summary && currentRow.raw_summary.trim().startsWith('{')) {
+    try {
+      basePayload = JSON.parse(currentRow.raw_summary);
+    } catch {
+      basePayload = {};
+    }
+  }
+
+  const nextPayload = {
+    version: 'ps_v1',
+    summary_text: '',
+    ...basePayload,
+    anamnesis: {
+      ...anamnesis,
+      updated_at: new Date().toISOString()
+    }
+  };
+
+  const { data, error } = await supabase
+    .from('patient_profiles')
+    .update({
+      raw_summary: JSON.stringify(nextPayload),
+      updated_at: new Date().toISOString()
+    })
+    .eq('id', profileId)
+    .select()
+    .single();
+
+  if (error) throw error;
+  return data;
+}
+
 async function callGeminiText(prompt: string): Promise<string> {
   const apiKey = getGeminiApiKey();
   if (!apiKey) {
@@ -665,13 +840,29 @@ function buildChronologicalClinicalDossier(profile: any, documents: any[]): stri
     return tA - tB; // dal più remoto al più recente per la narrazione clinica
   });
 
+  const storedAnamnesis = parseStoredAnamnesis(profile?.raw_summary);
+  const fisioLines = [
+    storedAnamnesis.fisiologica.fumo ? `Fumo: ${storedAnamnesis.fisiologica.fumo}` : null,
+    storedAnamnesis.fisiologica.alcol ? `Alcol: ${storedAnamnesis.fisiologica.alcol}` : null,
+    storedAnamnesis.fisiologica.abitudini_alimentari ? `Abitudini alimentari: ${storedAnamnesis.fisiologica.abitudini_alimentari}` : null,
+    storedAnamnesis.fisiologica.intolleranze ? `Intolleranze: ${storedAnamnesis.fisiologica.intolleranze}` : null,
+    storedAnamnesis.fisiologica.professione_esposizioni ? `Professione/Esposizioni: ${storedAnamnesis.fisiologica.professione_esposizioni}` : null,
+    storedAnamnesis.fisiologica.attivita_sonno_altro ? `Altro (sonno/alvo/autonomia): ${storedAnamnesis.fisiologica.attivita_sonno_altro}` : null
+  ].filter(Boolean);
+
+  const aprLines = storedAnamnesis.patologica_remota.map(
+    (e) => `- [${e.categoria}] ${e.titolo}${e.anno_o_data ? ` (${e.anno_o_data})` : ''}${e.dettagli ? `: ${e.dettagli}` : ''} [Fonte: ${e.fonte}]`
+  );
+
   const header = [
     `ANAGRAFICA PAZIENTE:`,
     `Nome: ${profile?.nome_completo || 'n/d'} | CF: ${profile?.codice_fiscale || 'n/d'} | Sesso: ${profile?.sesso || 'n/d'} | Data nascita: ${profile?.data_nascita || 'n/d'}`,
     `Allergie registrate: ${(profile?.allergie || []).join(', ') || 'Nessuna nota'}`,
     `Numero totale referti fonte: ${sorted.length}`,
+    fisioLines.length ? `\nANAMNESI FISIOLOGICA REGISTRATA:\n${fisioLines.join('\n')}` : '',
+    aprLines.length ? `\nANAMNESI PATOLOGICA REMOTA REGISTRATA:\n${aprLines.join('\n')}` : '',
     `\nELENCO CRONOLOGICO DEI REFERTI MEDICI ORIGINALI (dal più remoto al più recente):`
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 
   const entries = sorted.map((d, idx) => {
     const ed = d.extracted_data || {};
